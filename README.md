@@ -142,13 +142,13 @@ Google 官方的 MobileNetV3-Small 特征模型接收 RGB 三通道图像。后�
 
 **帧源约定。** 摄像头和开发录像都向客户端提供 `Frame(frame_id, t_ms, bgr)`。编号在同一会话内递增；摄像头的 `t_ms` 取采集时的单调时钟，录像的 `t_ms` 取该帧在原视频中的媒体时间（毫秒）。丙用原图显示预览，调用 `crop_frame(frame.bgr, roi)` 后把同一帧的编号、时间和裁剪图传给乙。图像为只读 BGR `uint8` 数组；乙统一转 RGB 并执行第 4.3 节的预处理。切换来源时重开会话并清空旧帧和动作状态。
 
-**无摄像头读帧示例（可直接运行）。** 在仓库根目录的 Python 环境中运行下例，将文件名替换为实际录像路径，即可得到与摄像头相同格式的第一帧。丁可用 `python test/camera_recorder.py` 录制开发素材。默认本地目录是 `fixtures/local/test-videos/`（Git 忽略），选定的共享片段可随仓库放在 `fixtures/shared/test-videos/`。
+**无摄像头读帧示例（可直接运行）。** 在仓库根目录的 Python 环境中运行下例即可从竖拇指测试片读取与摄像头相同格式的第一帧。丁可用 `python test/camera_recorder.py` 录制开发素材。默认保存到 `fixtures/test-videos/`，选定的共享片段可随仓库放在 `fixtures/shared/test-videos/`。
 
 ```python
 import cv2
 from camera import Frame, crop_frame
 
-video = cv2.VideoCapture("fixtures/shared/test-videos/my-clip.avi", cv2.CAP_FFMPEG)
+video = cv2.VideoCapture("fixtures/test-videos/thumb-up-live.avi", cv2.CAP_FFMPEG)
 try:
     ok, bgr = video.read()
     if not ok:
@@ -201,7 +201,7 @@ finally:
 | **可选**：依次做 6 → 2 → 1，最后保持 1 | 第三步确认时启动示例 2 一次。前两步显示进度，保持 1 期间事件数不增加。 |
 | **可选**：跳步、顺序错误或超时 | 示例 2 无启动事件。重新进入稳定的 6 后可以再试。 |
 
-**拍摄与交付按动作配对。** 每个动作交两条原片：`<动作>-label.avi` 测录制和打标签，`<动作>-live.avi` 测打标签后的实时使用。两条分开开机、表演、停机，场记分别记第一条的可标区间和第二条的预期命中时间。竖拇指、开盖、合盖共 6 条；加上可选的完整「6 → 2 → 1」共 8 条。逐条口令和时间码见[测试视频拍摄脚本](camera/测试视频拍摄脚本.md)。
+**实拍测试视频共 10 条。** 竖拇指、开盖、合盖和「6 → 2 → 1」各有两条独立录像。`*-label.avi` 用于录制和打标签，`*-live.avi` 用于绑定后的实时回放。另有场景 C（错误手势序列）和 D（杯口遮挡），场景 E（两分钟空闲观察）未拍摄。文件清单、可标区间和回放定位点见[测试视频说明](camera/测试视频说明.md)。
 
 测试「6 → 2 → 1」时，可以在同一段里依次拍正确顺序、回到空闲、再拍「6 → 1」跳步；也可以另存一段，方便队友单独重播。杯盖变化、遮挡、超时或换角度等场景按具体联调问题补拍。需要核对识别结果时，在片段说明中记录 `clipId`、预期动作及其在原片中的时间。
 
@@ -239,6 +239,7 @@ models/mobilenetv3-small/   本地 SavedModel、来源及校验信息
 demo-programs/              示例1.exe、示例3.exe、示例4.exe 及可选示例2.exe
 test/camera_recorder.py     已实现的测试录像录制窗口
 fixtures/local/             本地拍摄目录，受 Git 忽略
+fixtures/test-videos/       实拍测试录像，供标注与回放
 fixtures/shared/test-videos/  约定的共享录像位置，供开发时替代摄像头
 results/                    验收记录、事件 CSV 与本机性能记录
 scripts/                    首次安装、构建和本地启动脚本

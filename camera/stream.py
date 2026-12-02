@@ -38,7 +38,8 @@ class Frame:
 
 
 class CameraStream:
-    def __init__(self, device_id):
+    def __init__(self, device_id, *, mirror=False):
+        self._mirror = mirror
         self._changed = threading.Condition()
         self._stop = threading.Event()
         self._latest = None
@@ -66,6 +67,8 @@ class CameraStream:
                             if frame_id:
                                 raise RuntimeError("摄像头取帧中断，请检查设备连接")
                             break
+                        if self._mirror:
+                            image = cv2.flip(image, 1)
                         image.setflags(write=False)
                         frame_id += 1
                         with self._changed:
@@ -108,13 +111,13 @@ _device_lock = threading.Lock()
 _active = None
 
 
-def open_camera(device_id=0):
+def open_camera(device_id=0, *, mirror=False):
     """Open one device and wait for a first valid frame. Call outside the UI thread."""
     global _active
     with _device_lock:
         if _active is not None:
             raise RuntimeError("摄像头已打开，请共用现有采集流，或先关闭再切换设备")
-        stream = CameraStream(device_id)
+        stream = CameraStream(device_id, mirror=mirror)
         stream._thread.start()
         _active = stream
         try:

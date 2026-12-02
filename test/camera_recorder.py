@@ -22,6 +22,7 @@ class RecorderWindow:
     def __init__(self, root):
         self.root = root
         root.title("测试视频录制")
+        root.attributes("-topmost", True)
         root.geometry("760x670")
         root.minsize(540, 430)
         root.columnconfigure(0, weight=1)
@@ -38,7 +39,7 @@ class RecorderWindow:
         self.closing = False
 
         self.device = tk.StringVar(value="0")
-        self.directory = tk.StringVar(value=str(ROOT / "fixtures/local/test-videos"))
+        self.directory = tk.StringVar(value=str(ROOT / "fixtures/test-videos"))
         self.status = tk.StringVar(value="正在连接摄像头…")
         self.timer = tk.StringVar(value="00:00")
         self.started = 0.0
@@ -115,7 +116,7 @@ class RecorderWindow:
             self.status.set("请输入非负整数作为摄像头编号。")
             return
         self.status.set("正在连接摄像头…")
-        self.run_task("connect", open_camera, device_id)
+        self.run_task("connect", open_camera, device_id, mirror=True)
 
     def toggle_recording(self):
         if self.action == "record":
