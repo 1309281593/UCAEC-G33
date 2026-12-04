@@ -1,0 +1,188 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ucaec-g33:project",
+  "title": "Teachable Reality 项目配置",
+  "description": "单份 project.json。ID 唯一且永不复用；恰好一个类别 isIdle=true；规则引用的 classId/actionId 必须存在于同一项目；activeVersion 为 null 表示尚未启用模型。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "projectId",
+    "name",
+    "roi",
+    "categories",
+    "actions",
+    "rules",
+    "counters",
+    "activeVersion",
+    "createdAt",
+    "updatedAt"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1,
+      "description": "结构版本号；字段不兼容变更时递增，读取时按版本迁移。"
+    },
+    "projectId": {
+      "type": "string",
+      "pattern": "^prj_[0-9a-f]{12}$",
+      "description": "项目 ID，创建时生成，目录名与接口返回值均使用它。"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 40,
+      "description": "显示名称，可随时修改，不影响任何 ID。"
+    },
+    "roi": {
+      "type": "array",
+      "items": { "type": "number", "minimum": 0, "maximum": 1 },
+      "minItems": 4,
+      "maxItems": 4,
+      "description": "相对原图的左、上、右、下归一化取景框，满足 left < right、top < bottom。"
+    },
+    "categories": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/category" }
+    },
+    "actions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/action" }
+    },
+    "rules": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/rule" }
+    },
+    "counters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["category", "action", "rule", "version"],
+      "description": "各类 ID 的下一个可用序号，只增不减；删除对象后空出的号码不得复用。",
+      "properties": {
+        "category": { "type": "integer", "minimum": 2 },
+        "action": { "type": "integer", "minimum": 1 },
+        "rule": { "type": "integer", "minimum": 1 },
+        "version": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "activeVersion": {
+      "description": "当前启用的模型版本目录名；null 表示尚未训练或全部回退。",
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string", "pattern": "^ver_\\d{4}$" }
+      ]
+    },
+    "createdAt": { "type": "string", "format": "date-time" },
+    "updatedAt": { "type": "string", "format": "date-time" }
+  },
+  "$defs": {
+    "category": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["classId", "name"],
+      "properties": {
+        "classId": {
+          "type": "string",
+          "pattern": "^cls_\\d{4}$",
+          "description": "稳定类别 ID，同时是分类头输出下标的键；改名不改变它。"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20,
+          "description": "用户自定义显示名称，可随时修改，不影响 classId。"
+        },
+        "isIdle": {
+          "type": "boolean",
+          "default": false,
+          "description": "是否为空闲类。每个项目恰好一个为 true；空闲类参与训练，但不可作为动作规则的目标。"
+        }
+      }
+    },
+    "action": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actionId", "name", "exePath"],
+      "properties": {
+        "actionId": {
+          "type": "string",
+          "pattern": "^act_\\d{4}$",
+          "description": "稳定动作 ID；换绑程序不改变它。"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20
+        },
+        "exePath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "用户选择的本机程序路径，保存时规范为绝对路径；启动时按 actionId 查表，cwd 取该文件所在目录。"
+        }
+      }
+    },
+    "rule": {
+      "description": "触发规则。type 决定必填字段：pose 单姿态、state_change 状态变化、sequence 有序步骤。",
+      "oneOf": [
+        { "$ref": "#/$defs/poseRule" },
+        { "$ref": "#/$defs/stateChangeRule" },
+        { "$ref": "#/$defs/sequenceRule" }
+      ]
+    },
+    "poseRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ruleId", "type", "actionId", "classId", "enabled"],
+      "properties": {
+        "ruleId": { "type": "string", "pattern": "^rul_\\d{4}$" },
+        "type": { "const": "pose" },
+        "actionId": { "type": "string", "pattern": "^act_\\d{4}$" },
+        "classId": {
+          "type": "string",
+          "pattern": "^cls_\\d{4}$",
+          "description": "稳定命中该类别时触发；不得指向空闲类。"
+        },
+        "enabled": { "type": "boolean" }
+      }
+    },
+    "stateChangeRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ruleId", "type", "actionId", "fromClassId", "toClassId", "enabled"],
+      "properties": {
+        "ruleId": { "type": "string", "pattern": "^rul_\\d{4}$" },
+        "type": { "const": "state_change" },
+        "actionId": { "type": "string", "pattern": "^act_\\d{4}$" },
+        "fromClassId": { "type": "string", "pattern": "^cls_\\d{4}$" },
+        "toClassId": { "type": "string", "pattern": "^cls_\\d{4}$" },
+        "enabled": { "type": "boolean" }
+      }
+    },
+    "sequenceRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ruleId", "type", "actionId", "classIds", "enabled"],
+      "properties": {
+        "ruleId": { "type": "string", "pattern": "^rul_\\d{4}$" },
+        "type": { "const": "sequence" },
+        "actionId": { "type": "string", "pattern": "^act_\\d{4}$" },
+        "classIds": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 8,
+          "items": { "type": "string", "pattern": "^cls_\\d{4}$" },
+          "description": "按顺序确认的类别；相邻两步重复 ID 无意义，保存时拒绝。"
+        },
+        "stepTimeoutMs": {
+          "type": "integer",
+          "minimum": 500,
+          "maximum": 10000,
+          "default": 2000,
+          "description": "相邻两步的最长确认间隔，超时重置进度。"
+        },
+        "enabled": { "type": "boolean" }
+      }
+    }
+  }
+}

@@ -1,0 +1,10 @@
+# Teachable Reality 后端依赖（Windows 11 / Python 3.11.9 / CPU）
+# 创建环境：
+#   python -m venv .venv
+#   .venv\Scripts\python.exe -m pip install -r backend/requirements.txt
+# 说明：TensorFlow 固定 2.16.1。2.15.x 与 2.19+ 在本机被 Smart App Control 拦截的概率更高。
+# 本机 Smart App Control 会间歇性拦截未签名 DLL；若 import 失败请重试，演示前建议关闭该策略。
+tensorflow==2.16.1
+keras==3.15.1
+numpy==1.26.4
+opencv-python==4.11.0.86

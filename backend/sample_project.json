@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "projectId": "prj_9f3c2a71b4d0",
+  "name": "课堂演示",
+  "roi": [0.2, 0.15, 0.8, 0.85],
+  "categories": [
+    { "classId": "cls_0001", "name": "空闲", "isIdle": true },
+    { "classId": "cls_0002", "name": "OK" },
+    { "classId": "cls_0003", "name": "杯盖合上" },
+    { "classId": "cls_0004", "name": "杯盖打开" },
+    { "classId": "cls_0005", "name": "数字6" },
+    { "classId": "cls_0006", "name": "数字2" },
+    { "classId": "cls_0007", "name": "数字1" }
+  ],
+  "actions": [
+    { "actionId": "act_0001", "name": "示例1 手势反馈", "exePath": "C:\\UCAEC-G33\\demo-programs\\demo-1.exe" },
+    { "actionId": "act_0002", "name": "示例2 连续手势", "exePath": "C:\\UCAEC-G33\\demo-programs\\demo-2.exe" },
+    { "actionId": "act_0003", "name": "示例3 开盖", "exePath": "C:\\UCAEC-G33\\demo-programs\\demo-3.exe" },
+    { "actionId": "act_0004", "name": "示例4 合盖", "exePath": "C:\\UCAEC-G33\\demo-programs\\demo-4.exe" }
+  ],
+  "rules": [
+    { "ruleId": "rul_0001", "type": "pose", "actionId": "act_0001", "classId": "cls_0002", "enabled": true },
+    { "ruleId": "rul_0002", "type": "state_change", "actionId": "act_0003", "fromClassId": "cls_0003", "toClassId": "cls_0004", "enabled": true },
+    { "ruleId": "rul_0003", "type": "state_change", "actionId": "act_0004", "fromClassId": "cls_0004", "toClassId": "cls_0003", "enabled": true },
+    { "ruleId": "rul_0004", "type": "sequence", "actionId": "act_0002", "classIds": ["cls_0005", "cls_0006", "cls_0007"], "stepTimeoutMs": 2000, "enabled": false }
+  ],
+  "counters": { "category": 8, "action": 5, "rule": 5, "version": 3 },
+  "activeVersion": "ver_0002",
+  "createdAt": "2026-12-02T16:40:00+08:00",
+  "updatedAt": "2026-12-02T16:40:00+08:00"
+}

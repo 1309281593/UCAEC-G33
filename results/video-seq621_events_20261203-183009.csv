@@ -1,0 +1,2 @@
+eventId,sessionId,frameId,source,tMs,classId,ruleId,ruleType,versionId,actionId,launchResult,launchReason,createdAt
+evt_0001,ses_0001,243,replay,8066.666666666666,cls_0004,rul_0001,sequence,ver_0001,act_0001,PREVIEW,,2026-12-03T18:29:54+08:00

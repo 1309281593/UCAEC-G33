@@ -163,7 +163,7 @@ finally:
 
 **待接入客户端的行为。** 丁将连续解码封装为可替换的录像帧源，开发入口选文件时跳过摄像头初始化。选第一条时，丙将帧流接入「录制示教」界面，让测试人员实际操作录制、停止、选段和打标签。切换到第二条时保留项目标签、已启用模型和动作绑定，重置帧号与触发状态，按媒体时间预览并走约 100 毫秒一次的实时推理提交入口。乙按帧时间判断超时，录像中的绑定命中返回 `PREVIEW`。片尾释放文件并结束会话。
 
-下表中的 `camera` 采集与裁剪接口已经可用；项目管理、训练、触发和会话方法为乙、丙待实现的联调约定。
+下表中的 `camera` 采集与裁剪接口已经可用；项目管理、训练、触发和会话方法已在 `backend/` 实现，丙按同一签名接入，使用方式见 5.4。
 
 | 方法或信号 | 输入与结果 |
 | --- | --- |
@@ -180,6 +180,129 @@ finally:
 | `get_event(event_id)`、`correct_frames(event_id, labels_by_frame)` | 获取事件详情与可用缩略图，或按帧 ID 提交修正标签以供候选训练。缓存到期时提示重新演示。 |
 
 每条动作记录至少包含事件号、会话号、帧号、输入来源、时间、稳定类别、模型版本、动作 ID 和启动结果。捕获到反馈的端到端耗时由前端使用同一单调时钟计算。后端独立记录模型计算和启动请求耗时，便于定位瓶颈。
+
+### 5.4 乙侧后端接口与联调
+
+后端位于 `backend/`，纯 Python 实现，不依赖 Qt。丙的界面层直接调用下列函数；耗时、状态与失败原因都在返回值里。
+
+**环境准备**
+
+```
+python -m venv .venv
+.venv\Scripts\python -m pip install -r backend\requirements.txt
+```
+
+依赖已锁定在 `backend/requirements-lock.txt`。TensorFlow 固定在 2.16.1：更新版本可能被 Windows 智能应用控制拦截。
+
+**项目、类别与样本**
+
+```python
+from backend import config, samples, store
+
+project = store.create_project({"name": "课堂演示"})
+pid = project["projectId"]
+
+config.add_class(pid, "OK")                    # 返回 {"classId": "cls_0002", ...}
+config.save_action(pid, {"name": "示例1", "exePath": r"C:\demo\demo.exe"})
+config.save_rule(pid, {"type": "pose", "classId": "cls_0002", "actionId": "act_0001"})
+
+summary = samples.import_clip(pid, image_paths, manifest)
+```
+
+- `save_action` 不带 `actionId` 时分配新 ID，带则原地更新；改绑程序不改变动作 ID。
+- `import_clip` 返回 `accepted / existing / invalid`，单帧失败不影响其余帧。
+- 规则类型为 `pose`、`state_change`、`sequence`，引用同一项目的类别与动作。
+
+**训练与版本**
+
+```python
+from backend import versions
+from backend.training_service import TrainingService
+
+service = TrainingService(on_event)      # on_event 在后台线程被调用
+task_id = service.start_training(pid)    # 立即返回 trn_0001
+
+versions.activate_version(pid, "ver_0001")
+```
+
+事件类型：`started`、`stage`（`validating / extracting / training`）、`epoch`、`finished`、`failed`，均带 `taskId`。Qt 层必须用队列连接（如 `Qt.QueuedConnection`）把事件转回主线程后再更新控件。
+
+启用前会核对类别顺序、骨干摘要、预处理版本与分类头文件，并用固定测试图重放；回退到旧版本也走同一接口。
+
+**实时会话**
+
+```python
+from backend.sessions import SessionService
+
+sessions = SessionService()
+sid = sessions.start_session(pid, "camera", "control")
+result = sessions.submit_frame(sid, frame_id, t_ms, crop)
+
+result["stableClassId"]   # None 表示 UNCERTAIN
+result["candidateFrames"] # 稳定判定连帧进度
+result["events"]          # 动作事件，含 launch 结果
+sessions.stop_session(sid)
+print(sessions.get_performance(sid))
+```
+
+- 录像来源只能用 `preview`，`control` 只允许摄像头。
+- 开始新会话、停止控制或 `activeVersion` 变化后，旧会话的提交会被拒绝，旧帧结果不会返回。
+- `crop` 须为 BGR `uint8` 三通道数组；`tMs` 摄像头用单调时钟，录像用媒体时间。
+
+动作事件的 `launch.result` 为 `STARTED / ALREADY_RUNNING / PREVIEW / FAILED`；同一程序已启动时返回 `ALREADY_RUNNING`，录像与预览模式只返回 `PREVIEW`。
+
+**事件回看与纠正**
+
+```python
+from backend import corrections
+from backend.events import EventStore
+
+EventStore().get_event(pid, event_id)
+corrections.correct_frames(pid, event_id, {12: "cls_0002", 13: None})
+```
+
+纠正帧写入 `samples/fix-<eventId>/` 并固定进训练集；帧号传 `None` 表示舍弃。关键帧过期时返回提示，需重新演示。
+
+**性能与验收**
+
+```python
+from backend import report
+
+report.export_acceptance(pid, performance=sessions.get_performance())
+```
+
+导出 Markdown 到 `results/`，含事件统计、P50/P95、推理频率、版本与依赖版本，并归档事件 CSV。验收目标：每秒至少 6 次有效推理，动作延迟 P95 不超过 850 毫秒。
+
+**离线回放与测试**
+
+```
+.venv\Scripts\python.exe scripts\replay_clip.py --project prj_xxxxxxxxxxxx --video fixtures\shared\test-videos\demo.avi --max-frames 300
+.venv\Scripts\python.exe scripts\e2e_check.py
+.venv\Scripts\python.exe -m unittest discover -s tests
+```
+
+回放脚本按媒体时间逐帧提交，事件固定为 `PREVIEW`，片尾打印帧数与耗时。端到端检查用合成图片跑通「导入 → 特征 → 训练 → 启用 → 会话触发 → 纠正 → 验收导出」，并在 `results/` 留下报告。当前测试 177 项通过、1 项跳过。
+
+**模块索引**
+
+| 模块 | 职责 |
+| --- | --- |
+| `store` | 项目读写、原子保存与结构/语义校验 |
+| `config` | 类别、动作、规则的增量修改与 `get_status` |
+| `samples` | 图片组校验、导入与片段枚举 |
+| `dataset` | 按片段汇总特征并划分 train/val |
+| `features` | MobileNetV3-Small 骨干、预处理与特征缓存 |
+| `training` | 分类头训练与候选版本落盘 |
+| `training_service` | 后台训练任务与进度事件 |
+| `versions` | 版本枚举、自检与启用/回退 |
+| `state_machine` | 单帧确认与稳定判定 |
+| `rules` | 姿态、状态变化、有序步骤裁决 |
+| `launcher` | 本地程序启动与单实例控制 |
+| `events` | 事件 CSV 与关键帧缓存 |
+| `corrections` | 误触帧纠正与去重入库 |
+| `sessions` | 会话生命周期、推理与规则串联 |
+| `metrics` | 首帧加载、单帧推理、启动耗时统计 |
+| `report` | 验收记录导出 |
 
 ## 6. 测试与验收
 
