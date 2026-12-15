@@ -116,6 +116,40 @@ class SessionTests(unittest.TestCase):
         session_id = service.start_session(self.pid, "replay", "preview")
         self.assertTrue(session_id.startswith("ses_"))
 
+    @patch("backend.sessions.versions.check_preview")
+    def test_preload_does_not_start_session_and_transfers_engine_once(self, check):
+        service, engines, launcher = self.service()
+        service.preload(self.pid, "ver_0001")
+        check.assert_called_once()
+        self.assertEqual(len(engines), 1)
+        self.assertEqual(engines[0].calls, 0)
+        self.assertFalse(launcher.calls)
+        session = service.start_session(self.pid, "replay", "preview")
+        self.assertEqual(session, "ses_0001")
+        service.submit_frame(session, 1, 0, self.crop)
+        self.assertEqual(len(engines), 1)
+        self.assertEqual(engines[0].calls, 1)
+        service.stop_session(session)
+        self.assertTrue(engines[0].closed)
+        service.start_session(self.pid, "camera", "preview")
+        self.assertEqual(len(engines), 2)
+
+    @patch("backend.sessions.versions.check_preview")
+    def test_preload_never_crosses_projects_or_versions(self, _check):
+        service, engines, _ = self.service()
+        service.preload(self.pid, "ver_0001")
+        self.set_active("ver_0002")
+        service.start_session(self.pid, "camera", "preview")
+        self.assertTrue(engines[0].closed)
+        self.assertEqual(engines[1].version, "ver_0002")
+        other = store.create_project(root=self.root)
+        other["activeVersion"] = "ver_0002"
+        store.save_project(other, root=self.root)
+        service.preload(self.pid, "ver_0002")
+        service.start_session(other["projectId"], "camera", "preview")
+        self.assertTrue(engines[2].closed)
+        self.assertEqual(len(engines), 4)
+
     def test_rejects_unknown_source_or_mode(self):
         service, _, _ = self.service()
         for source, mode in (("file", "preview"), ("camera", "auto")):

@@ -27,6 +27,7 @@ fixtures/local/
 /fixtures/**/*.mov
 /fixtures/**/*.webm
 /results
+/models/showcase
 
 # PyInstaller 构建产物和由 scripts/build-demos.ps1 编译的示例程序
 build/

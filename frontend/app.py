@@ -6,8 +6,11 @@ from typing import Optional
 
 from PySide6.QtWidgets import QApplication
 
+from backend.store import ProjectError
+
 from .paths import data_root, models_dir
 from .service import DesktopService
+from .startup import install_showcase
 from .window import MainWindow
 
 
@@ -27,8 +30,16 @@ def build_window(*, device_id: int = 0, video: Optional[Path] = None,
     """创建服务与主窗口；调用方负责 ``window.show()`` 与事件循环。"""
     service = DesktopService(Path(root) if root else data_root(),
                              Path(model_dir) if model_dir else models_dir())
+    warning = None
+    if root is None:  # 显式指定 --projects 时保留独立项目目录的内容。
+        try:
+            install_showcase(service.root)
+        except (OSError, ProjectError) as exc:
+            warning = f"无法初始化内置演示项目，仍可使用其他项目。{exc}"
     window = MainWindow(service, device_id=device_id, video_path=video,
                         autoconnect=autoconnect)
+    if warning:
+        window.statusBar().showMessage(warning, 15000)
     return window, service
 
 

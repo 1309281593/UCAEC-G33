@@ -654,7 +654,8 @@ class ControlPanel(QWidget):
         super().__init__(parent)
         self.service = service
         layout = _panel(self)
-        layout.addWidget(label("识别与控制", "title"))
+        self.model_label = label("", "accent")
+        layout.addLayout(_row(label("识别与控制", "title"), None, self.model_label))
         self.mode_label = _wrap("")
         layout.addWidget(self.mode_label)
         self.preview = button("识别预览", self.previewRequested.emit, "play", "primary")
@@ -691,6 +692,7 @@ class ControlPanel(QWidget):
         self.stats.setText("查看性能" if self.performance.isHidden() else "收起性能")
 
     def set_running(self, running: bool, *, live: bool, session_id: str = ""):
+        self.model_label.setVisible(not running)
         for item in (self.preview, self.start):
             item.setVisible(not running)
         for item in (self.stop, self.current, self.detail, self.stats, self.rate):

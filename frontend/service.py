@@ -33,6 +33,7 @@ from .throttle import InferenceGate, RateMeter
 
 
 class DesktopService(QObject):
+    _preloadFinished = Signal(str, str, str)
     _sessionLoaded = Signal(object)
     _frameReady = Signal(object)
     _versionReady = Signal(object)
@@ -68,6 +69,7 @@ class DesktopService(QObject):
                  parent: Optional[QObject] = None):
         super().__init__(parent)
         self.bridge = BackendBridge(root, model_dir)
+        self._preloadFinished.connect(self._preload_finished, Qt.QueuedConnection)
         self._sessionLoaded.connect(self._session_loaded, Qt.QueuedConnection)
         self._frameReady.connect(self._publish_frame, Qt.QueuedConnection)
         self._versionReady.connect(self._version_ready, Qt.QueuedConnection)
@@ -521,6 +523,39 @@ class DesktopService(QObject):
         self.refresh_versions()
 
     # ---------------------------------------------------------------- 实时会话
+    def preload_model(self) -> None:
+        """后台准备启动项目的已启用模型，界面和帧源仍可立即操作。"""
+        if not self.project or not self.project.get("activeVersion"):
+            return
+        pid, version = self.project["projectId"], self.project["activeVersion"]
+        self.notice.emit(f"正在加载默认项目的模型 {version}…")
+
+        def job():
+            with self._load_lock:
+                if self._closing or self.loading or self._session_id:
+                    return
+                try:
+                    self.bridge.sessions.preload(pid, version)
+                    error = ""
+                except Exception as exc:
+                    error = str(exc)
+                if self._closing:
+                    self.bridge.sessions.discard_preload()
+                else:
+                    self._preloadFinished.emit(pid, version, error)
+
+        self._executor.submit(job)
+
+    def _preload_finished(self, pid, version, error):
+        project = self.project or {}
+        if (self._closing or self.loading or self._session_id or project.get("projectId") != pid
+                or project.get("activeVersion") != version):
+            return
+        if error:
+            self.notice.emit(f"模型预加载失败，开始识别时将重试。{error}")
+        else:
+            self.notice.emit(f"默认项目已就绪，已加载模型 {version}")
+
     @property
     def session_id(self) -> Optional[str]:
         return self._session_id
@@ -817,6 +852,7 @@ class DesktopService(QObject):
     # ---------------------------------------------------------------- 收尾
     def shutdown(self) -> None:
         self._closing = True
+        self.bridge.sessions.discard_preload()
         self.stop_control()
         self.stop_recording()
         source, self.source = self.source, None

@@ -20,10 +20,11 @@ from .dialogs import (ActionDialog, CorrectionDialog, NewProjectDialog, RuleDial
 from .design import SelectBox, STYLE, Welcome, button, icon, label, paper
 from .geometry import FULL_FRAME
 from .panels import ControlPanel, RulesPanel, TeachPanel, TrainingPanel
-from .paths import data_root, demo_programs_dir
+from .paths import demo_programs_dir
 from .preview import PreviewWidget
-from .project import describe_launch, prediction_text
+from .project import describe_launch, effect_id, prediction_text
 from .service import DesktopService
+from .startup import SHOWCASE_ID
 
 PREVIEW_INTERVAL_MS = 33
 PERFORMANCE_INTERVAL_MS = 1000
@@ -40,6 +41,8 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.service = service
         self.settings = QSettings("UCAEC", "TeachableReality")
+        self._default_key = f"defaultProject/{service.root.resolve().as_posix()}"
+        self._default_id = self.settings.value(self._default_key, SHOWCASE_ID, type=str)
         self._frame_id = 0
         self._project: Optional[dict] = None
         self._status: dict = {}
@@ -283,6 +286,8 @@ class MainWindow(QMainWindow):
         new_project.triggered.connect(lambda: self._new_project())
         self.new_action = new_project
         file_menu.addAction(new_project)
+        self.default_action = file_menu.addAction("设为默认项目")
+        self.default_action.triggered.connect(self._toggle_default_project)
         export_report = QAction("导出验收记录", self)
         export_report.triggered.connect(lambda: self.service.export_report())
         file_menu.addAction(export_report)
@@ -352,14 +357,32 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ 项目
     def _restore_projects(self) -> None:
         self._reload_projects()
-        last = self.settings.value("lastProject", "", type=str)
-        index = self.project_box.findData(last) if last else -1
+        index = self.project_box.findData(self._default_id) if self._default_id else -1
         if index < 0:
-            index = 0
+            last = self.settings.value("lastProject", "", type=str)
+            index = max(0, self.project_box.findData(last))
         self.project_box.blockSignals(True)
         self.project_box.setCurrentIndex(index)
         self.project_box.blockSignals(False)
         self._project_selected(index)
+        if (self._project and self._project["projectId"] == self._default_id
+                and self._status.get("model", {}).get("ready")):
+            self.service.preload_model()
+
+    def _toggle_default_project(self) -> None:
+        if not self._project:
+            return
+        pid = self._project["projectId"]
+        self._default_id = "" if self._default_id == pid else pid
+        self.settings.setValue(self._default_key, self._default_id)
+        self._update_default_action()
+        message = (f"以后启动时将打开「{self._project['name']}」" if self._default_id
+                   else "已取消默认项目，以后启动时将打开上次使用的项目")
+        self.statusBar().showMessage(message, 6000)
+
+    def _update_default_action(self):
+        pinned = self._project and self._project["projectId"] == self._default_id
+        self.default_action.setText("取消默认项目" if pinned else "设为默认项目")
 
     def _reload_projects(self) -> None:
         projects = self.service.projects()
@@ -379,7 +402,6 @@ class MainWindow(QMainWindow):
     def _project_selected(self, index: int) -> None:
         project_id = self.project_box.itemData(index)
         if project_id:
-            self.settings.setValue("lastProject", project_id)
             self.service.open_project(project_id)
 
     def _on_project_changed(self, project: Optional[dict]) -> None:
@@ -396,6 +418,7 @@ class MainWindow(QMainWindow):
         if (project or {}).get("categories") != (self._project or {}).get("categories"):
             self._trial = None
         self._project = project
+        self._update_default_action()
         self.preview.set_roi(tuple(project["roi"]) if project else FULL_FRAME)
         self._roi_text()
         if project and self._activating_version == project.get("activeVersion") and self._activating_version:
@@ -879,6 +902,14 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ 杂项
     def _on_status(self, status: dict) -> None:
         self._status = status or {}
+        model = self._status.get("model") or {}
+        text = ""
+        if model.get("ready"):
+            text = model["activeVersion"]
+            count = sum(effect_id(a) != "none" for a in self._status.get("actions", []))
+            if count:
+                text += f"  ·  {count} 个 AR 绑定"
+        self.control.model_label.setText(text)
         self._refresh_start_button()
 
     def _on_error(self, message: str) -> None:
@@ -904,13 +935,16 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "验收记录", "\n".join(lines))
 
     def _open_data_dir(self) -> None:
-        path = data_root()
+        path = self.service.root.resolve()
         path.mkdir(parents=True, exist_ok=True)
         if not _reveal(path):
             QMessageBox.information(self, "数据目录", str(path))
 
     def _show_guide(self) -> None:
         QMessageBox.information(self, "操作步骤", (
+            "内置项目可直接在「控制」页点击「识别预览」，试试竖拇指、打开水杯或依次做出 6、2、1。\n"
+            "切换项目后，可在「文件」中将它设为默认项目。\n\n"
+            "要自己训练模型，请按以下步骤操作。\n"
             "1. 新建项目。课堂预设已配好阅读台灯、点赞和示例程序。\n"
             "2. 在示教页选中类别，录制或导入示范。每类都要有样本，别忘了空闲。\n"
             "3. 确认画面和标签，保存标注。可点「继续标注」重复使用同一条录像。\n"

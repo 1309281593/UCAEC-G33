@@ -46,8 +46,35 @@ class SessionService:
         self._recent_frames = recent_frames
         self._lock = threading.RLock()
         self._start_lock = threading.Lock()
+        self._preloaded = None
         self._sessions = {}
         self._counter = itertools.count(1)
+
+    def preload(self, project_id, version_id):
+        """预加载权重，不创建会话、读取画面或触发动作。"""
+        with self._start_lock:
+            project = store.load_project(project_id, root=self._root)
+            versions.check_preview(project, version_id, root=self._root, model_dir=self._model_dir)
+            self.discard_preload()
+            engine = self._factory(project_id, version_id, root=self._root, model_dir=self._model_dir)
+            with self._lock:
+                self._preloaded = (project_id, version_id, engine)
+
+    def discard_preload(self):
+        with self._lock:
+            prepared, self._preloaded = self._preloaded, None
+        if prepared:
+            prepared[2].close()
+
+    def _take_engine(self, project_id, version):
+        # 只交给匹配的第一个会话。规则和动作始终从最新的项目配置构建。
+        with self._lock:
+            prepared, self._preloaded = self._preloaded, None
+        if prepared:
+            if prepared[:2] == (project_id, version):
+                return prepared[2]
+            prepared[2].close()
+        return self._factory(project_id, version, root=self._root, model_dir=self._model_dir)
 
     def start_session(self, project_id, source, mode, *, version_id=None):
         with self._start_lock:
@@ -77,7 +104,7 @@ class SessionService:
         if not self._evaluation:
             self._events.cleanup(project_id, root=self._root)
         started = time.perf_counter()
-        engine = self._factory(project_id, version, root=self._root, model_dir=self._model_dir)
+        engine = self._take_engine(project_id, version)
         first_load_ms = (time.perf_counter() - started) * 1000
 
         with self._lock:

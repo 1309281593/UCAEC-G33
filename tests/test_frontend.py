@@ -754,6 +754,61 @@ class WindowSmokeTests(unittest.TestCase):
             self.submit(self.window._correct_event, correct)
             save.assert_called_once_with("evt_0001", {15: "cls_0001"})
 
+    def test_default_showcase_is_ready_on_first_launch_and_preserves_edits(self):
+        from frontend.app import build_window
+        from frontend.startup import SHOWCASE_ID
+
+        root = self.tmp / "fresh"
+        with patch.dict(os.environ, UCAEC_DATA_ROOT=str(root)), \
+                patch("frontend.service.DesktopService.preload_model") as preload:
+            window, service = build_window(autoconnect=False)
+            self.addCleanup(window.close)
+            self.assertEqual(service.project["projectId"], SHOWCASE_ID)
+            self.assertEqual(service.project["activeVersion"], "ver_0002")
+            self.assertEqual([a["overlay"] for a in service.project["actions"]], ["like", "lamp", "car"])
+            self.assertTrue(window._status["ready"])
+            self.assertEqual(window.tabs.currentWidget(), window.control)
+            self.assertIn("3 个 AR 绑定", window.control.model_label.text())
+            self.assertIsNone(service.session_id)
+            preload.assert_called_once()
+            service.set_rule_enabled("rul_0002", False)
+            other = service.create_project("另一个项目", FULL_FRAME)
+            window.close()
+            reopened, restored = build_window(autoconnect=False)
+            self.addCleanup(reopened.close)
+            self.assertEqual(restored.project["projectId"], SHOWCASE_ID)
+            self.assertFalse(restored.project["rules"][1]["enabled"])
+            self.assertGreaterEqual(reopened.project_box.findData(other["projectId"]), 0)
+            self.assertEqual(reopened.default_action.text(), "取消默认项目")
+
+    def test_pin_and_unpin_project_in_file_menu(self):
+        from frontend.app import build_window
+
+        first = self.service.create_project("固定", FULL_FRAME)["projectId"]
+        self.window.default_action.trigger()
+        second = self.service.create_project("临时", FULL_FRAME)["projectId"]
+        self.assertEqual(self.window.default_action.text(), "设为默认项目")
+        window, service = build_window(root=self.service.root, autoconnect=False)
+        self.addCleanup(window.close)
+        self.assertEqual(service.project["projectId"], first)
+        window.default_action.trigger()
+        window.project_box.setCurrentIndex(window.project_box.findData(second))
+        reopened, restored = build_window(root=self.service.root, autoconnect=False)
+        self.addCleanup(reopened.close)
+        self.assertEqual(restored.project["projectId"], second)
+
+    def test_missing_pinned_project_falls_back_to_last_project(self):
+        from frontend.app import build_window
+
+        first = self.service.create_project("已移走", FULL_FRAME)["projectId"]
+        self.window.default_action.trigger()
+        self.service.create_project("备用", FULL_FRAME)
+        last = self.service.create_project("上次使用", FULL_FRAME)["projectId"]
+        (self.service.root / first).rename(self.tmp / "moved")
+        window, service = build_window(root=self.service.root, autoconnect=False)
+        self.addCleanup(window.close)
+        self.assertEqual(service.project["projectId"], last)
+
     def test_single_project_reopens_and_switching_clears_rows(self):
         from frontend.app import build_window
         project = self.service.create_project("重开", FULL_FRAME)

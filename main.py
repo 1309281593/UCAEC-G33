@@ -71,13 +71,32 @@ def diagnostics(args: argparse.Namespace) -> int:
         from backend.features import Backbone, IMAGE_SIZE
 
         batch = np.zeros((1, IMAGE_SIZE, IMAGE_SIZE, 3), dtype=np.float32)
-        features = Backbone(model_dir)(batch)
+        backbone = Backbone(model_dir)
+        features = backbone(batch)
         if features.ndim != 2 or features.shape[0] != 1 or not np.isfinite(features).all():
             raise ValueError("特征输出异常")
         print(f"  骨干前向    : 通过，输出 {features.shape}")
     except Exception as exc:
         print(f"  骨干前向    : 失败（{exc}）")
         return 2
+
+    if not args.projects and not args.model_dir:
+        try:
+            from backend.inference import InferenceEngine
+            from frontend.startup import load_showcase
+
+            source, demo = load_showcase()
+            engine = InferenceEngine(demo["projectId"], demo["activeVersion"],
+                                     root=source, backbone=backbone)
+            try:
+                engine.predict(np.zeros((IMAGE_SIZE, IMAGE_SIZE, 3), dtype=np.uint8))
+            finally:
+                engine.close()
+            print(f"  内置项目    : {demo['name']}  [{demo['activeVersion']}] "
+                  f"{len(demo['rules'])} 条规则，推理通过")
+        except Exception as exc:
+            print(f"  内置项目    : 失败（{exc}）")
+            return 2
 
     try:
         from frontend.service import DesktopService
