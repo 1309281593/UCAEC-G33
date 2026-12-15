@@ -41,6 +41,37 @@ class LauncherTests(unittest.TestCase):
         self.assertGreaterEqual(result["durationMs"], 0.0)
         self.assertEqual(popen.calls, [([str(self.exe)], {"shell": False, "cwd": str(self.exe.parent)})])
 
+    def test_ar_only_never_starts_a_process_even_in_control(self):
+        popen = FakePopen()
+        launcher = Launcher(popen=popen)
+        action = {"name": "开灯", "overlay": "lamp", "overlayPosition": [.3, .4]}
+        for preview, outcome in ((True, "PREVIEW"), (False, "OVERLAY")):
+            result = launcher.launch(action, preview=preview)
+            self.assertEqual(result["result"], outcome)
+            self.assertEqual(result["overlay"], "lamp")
+            self.assertEqual(result["overlayPosition"], [.3, .4])
+        self.assertEqual(popen.calls, [])
+
+    def test_program_and_overlay_share_the_same_trigger(self):
+        popen = FakePopen()
+        launcher = Launcher(popen=popen)
+        action = {**self.action, "overlay": "car"}
+        self.assertEqual(launcher.launch(action, preview=True)["overlay"], "car")
+        self.assertEqual(popen.calls, [])
+        for expected in ("STARTED", "ALREADY_RUNNING"):
+            outcome = launcher.launch(action)
+            self.assertEqual(outcome["result"], expected)
+            self.assertEqual(outcome["overlay"], "car")
+        self.assertEqual(len(popen.calls), 1)
+
+    def test_old_demo_actions_can_opt_out(self):
+        launcher = Launcher()
+        for exe, effect in (("ThumbUp.exe", "like"), ("BookOpen.exe", "lamp")):
+            action = {"exePath": "C:/demo/" + exe}
+            self.assertEqual(launcher.launch(action, preview=True)["overlay"], effect)
+            action["overlay"] = "none"
+            self.assertNotIn("overlay", launcher.launch(action, preview=True))
+
     def test_second_launch_reports_already_running(self):
         popen = FakePopen()
         launcher = Launcher(popen=popen)

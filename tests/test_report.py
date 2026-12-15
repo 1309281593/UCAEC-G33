@@ -92,6 +92,21 @@ class ReportTests(unittest.TestCase):
         self.assertIn("暂无事件", text)
         self.assertIn("未提供性能数据", text)
 
+    def test_preview_cannot_substitute_for_control_feedback(self):
+        output = self.export(performance={"p95Ms": 12, "ratePerSec": 10,
+                                          "feedback": {"count": 0, "p95Ms": 0}})
+        text = Path(output["reportPath"]).read_text(encoding="utf-8")
+        self.assertIn("动作反馈 P95 | 未测量", text)
+        self.assertIn("启动请求 P95 | 未测量", text)
+        self.assertIn("无法判定", text)
+
+    def test_latency_target_uses_feedback_and_rate(self):
+        output = self.export(performance={"p95Ms": 12, "ratePerSec": 10,
+                                          "feedback": {"count": 2, "p95Ms": 851}})
+        text = Path(output["reportPath"]).read_text(encoding="utf-8")
+        self.assertIn("动作反馈 P95 | 851 ms", text)
+        self.assertIn("未达到", text)
+
 
 if __name__ == "__main__":
     unittest.main()

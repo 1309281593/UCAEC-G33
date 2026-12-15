@@ -1,13 +1,41 @@
+# Python 环境与缓存
 __pycache__/
+*.py[cod]
 .venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# 本机解释器、编辑器与协作工具配置
+/.python-path.local
+/.vscode/settings.json
+.idea/
+.workbuddy/
+~$*
+.DS_Store
+Thumbs.db
+
+# 本机项目、示教数据和测试录像
 projects/
 fixtures/local/
 *.avi
+/fixtures/**/*.mp4
+/fixtures/**/*.mkv
+/fixtures/**/*.mov
+/fixtures/**/*.webm
+/results
 
-# 丙的客户端：构建与打包产物
+# PyInstaller 构建产物和由 scripts/build-demos.ps1 编译的示例程序
 build/
 dist/
 *.spec
+/demo-programs/BookOpen.exe
+/demo-programs/ThumbUp.exe
 
-# 本地协作工具数据（不入库）
-.workbuddy/
+# 自动导出的验收记录和版本对比，保留有固定名称的文档与示例数据
+/results/prj_*_[0-9]*-[0-9]*.md
+/results/prj_*_events_*.csv
+/results/prj_*_compare_*.json

@@ -6,11 +6,10 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 
 from backend import store, versions
+from backend.overlays import ACTION_FIELDS, program_missing
 
-_ACTION_FIELDS = {"actionId", "name", "exePath"}
 _RULE_FIELDS = {
     "pose": {"ruleId", "type", "actionId", "classId", "enabled"},
     "state_change": {"ruleId", "type", "actionId", "fromClassId", "toClassId", "enabled"},
@@ -38,18 +37,23 @@ def save_action(project_id, action, *, root=None):
     project = store.load_project(project_id, root=root)
     if not isinstance(action, dict):
         raise store.ProjectValidationError(["action 必须是对象"])
-    extra = set(action) - _ACTION_FIELDS
+    extra = set(action) - ACTION_FIELDS
     if extra:
         raise store.ProjectValidationError([f"动作包含未知字段：{sorted(extra)}"])
 
     name = action.get("name")
     if isinstance(name, str):
         name = name.strip()
-    exe_path = action.get("exePath")
-    if isinstance(exe_path, str) and exe_path.strip():
-        exe_path = os.path.abspath(os.path.expanduser(exe_path.strip()))
+    exe_path = action.get("exePath", "")
+    if isinstance(exe_path, str):
+        exe_path = exe_path.strip()
+        if exe_path:
+            exe_path = os.path.abspath(os.path.expanduser(exe_path))
 
     record = {"name": name, "exePath": exe_path}
+    for key in ("overlay", "overlayPosition"):
+        if key in action:
+            record[key] = action[key]
     action_id = action.get("actionId")
     if action_id is None:
         record["actionId"] = _allocate(project, "action", "act_")
@@ -57,6 +61,7 @@ def save_action(project_id, action, *, root=None):
     else:
         for existing in project["actions"]:
             if existing.get("actionId") == action_id:
+                existing.clear()
                 existing.update(record)
                 existing["actionId"] = action_id
                 break
@@ -162,15 +167,7 @@ def _model_status(project, root):
 
 
 def _action_status(project):
-    items = []
-    for action in project["actions"]:
-        items.append({
-            "actionId": action["actionId"],
-            "name": action["name"],
-            "exePath": action["exePath"],
-            "ready": Path(action["exePath"]).is_file(),
-        })
-    return items
+    return [{**action, "ready": not program_missing(action)} for action in project["actions"]]
 
 
 def _allocate(project, counter, prefix):

@@ -9,12 +9,15 @@ from typing import Dict, List, Optional
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QImage, QPixmap
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
+from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
                               QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QLabel,
                               QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
-                              QSlider, QStackedWidget, QVBoxLayout, QWidget)
+                              QScrollArea, QSlider, QStackedWidget, QVBoxLayout, QWidget, QSizePolicy)
 
+from backend.overlays import DEFAULT_POSITION, EFFECTS, effect_id
+from .overlays import PlacementPreview
 from .clip import Clip, ClipReader
+from .design import SelectBox, button, label as text_label
 from .images import read_image
 from .project import (MAX_PROJECT_NAME, MAX_SEQUENCE_STEPS, MAX_TEXT_NAME, MIN_SEQUENCE_STEPS,
                       MIN_STEP_TIMEOUT_MS, MAX_STEP_TIMEOUT_MS, RULE_TYPE_LABELS, class_name,
@@ -27,6 +30,7 @@ SKIP = object()
 def _localize(buttons: QDialogButtonBox, ok_text: str = "确定") -> QDialogButtonBox:
     """Qt 默认按钮是英文，统一改成本项目界面的中文文案。"""
     buttons.button(QDialogButtonBox.Ok).setText(ok_text)
+    buttons.button(QDialogButtonBox.Ok).setObjectName("primary")
     buttons.button(QDialogButtonBox.Cancel).setText("取消")
     return buttons
 
@@ -39,27 +43,36 @@ def _pixmap_from_bgr(bgr, width: int, height: int) -> QPixmap:
 
 
 class NewProjectDialog(QDialog):
-    def __init__(self, roi, parent=None):
+    def __init__(self, roi, parent=None, *, preset=True):
         super().__init__(parent)
         self.setWindowTitle("新建项目")
+        self.setMinimumWidth(440)
         self._roi = tuple(roi)
-        form = QFormLayout(self)
-        self.name = QLineEdit()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(25, 24, 25, 22)
+        layout.setSpacing(14)
+        layout.addWidget(text_label("给项目起个名字", "title"))
+        self.name = QLineEdit("课堂演示" if preset else "我的手势")
         self.name.setMaxLength(MAX_PROJECT_NAME)
-        self.name.setPlaceholderText("例如：课堂手势演示")
-        form.addRow("项目名称", self.name)
-        self.roi_label = QLabel("{:.2f} {:.2f} {:.2f} {:.2f}".format(*self._roi))
-        form.addRow("初始取景框", self.roi_label)
-        hint = QLabel("取景框取当前预览中的框选区域；没有框选时为整幅画面。"
-                      "新项目自带一个「空闲」类别。")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color:#5a6b73")
-        form.addRow(hint)
+        self.name.setPlaceholderText("项目名称")
+        self.name.selectAll()
+        layout.addWidget(self.name)
+        self.preset = QCheckBox("课堂预设（翻开书本、竖起大拇指）")
+        self.preset.setChecked(preset)
+        layout.addWidget(self.preset)
+        hint = text_label("", wrap=True)
+        layout.addWidget(hint)
+
+        def explain(active):
+            hint.setText("已配好 AR 台灯、点赞和示例程序。请录制空闲、竖拇指、书合上和书摊开四类画面。" if active
+                         else "项目自带空闲类别。你可以添加手势，再选择 AR 组件或本机程序。")
+        self.preset.toggled.connect(explain)
+        explain(preset)
         buttons = _localize(QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel),
                             "创建项目")
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
-        form.addRow(buttons)
+        layout.addWidget(buttons)
 
     def _accept(self) -> None:
         if not self.name.text().strip():
@@ -68,62 +81,95 @@ class NewProjectDialog(QDialog):
         self.accept()
 
     def payload(self) -> dict:
-        return {"name": self.name.text().strip(), "roi": self._roi}
+        return {"name": self.name.text().strip(), "roi": self._roi, "preset": self.preset.isChecked()}
 
 
 class ActionDialog(QDialog):
-    """为动作起名并选择本机程序（README §5.2）。"""
+    """选择画面反馈和可选的本机程序。"""
 
-    def __init__(self, action: Optional[dict] = None, demo_dir: Optional[Path] = None, parent=None):
+    def __init__(self, action: Optional[dict] = None, demo_dir: Optional[Path] = None, parent=None,
+                 *, image=None):
         super().__init__(parent)
         self.setWindowTitle("响应动作")
-        self.setMinimumWidth(520)
-        self._action_id = (action or {}).get("actionId")
+        self.setMinimumWidth(540)
+        action = action or {}
+        self._action_id = action.get("actionId")
+        self._demo_dir = demo_dir
         form = QFormLayout(self)
-        self.name = QLineEdit(action.get("name", "") if action else "")
+        form.setContentsMargins(22, 18, 22, 18)
+        form.setVerticalSpacing(10)
+        self.name = QLineEdit(action.get("name", ""))
         self.name.setMaxLength(MAX_TEXT_NAME)
-        self.name.setPlaceholderText("例如：启动示例 1")
         form.addRow("动作名称", self.name)
 
+        self.overlay = SelectBox()
+        self.overlay.addItem("不叠加，仅启动本机程序", "none")
+        for key, name in EFFECTS.items():
+            self.overlay.addItem(name, key)
+        self.overlay.setCurrentIndex(self.overlay.findData(effect_id(action)))
+        form.addRow("AR 组件", self.overlay)
+        self.stage = PlacementPreview(image, action.get("overlayPosition", DEFAULT_POSITION))
+        form.addRow(self.stage)
+        self.instructions = text_label("", wrap=True)
+        form.addRow(self.instructions)
+
         row = QHBoxLayout()
-        self.program = QLineEdit(action.get("exePath", "") if action else "")
-        self.program.setPlaceholderText("选择本机 .exe 或脚本")
+        self.program = QLineEdit(action.get("exePath", ""))
+        self.program.setClearButtonEnabled(True)
         browse = QPushButton("浏览…")
         browse.clicked.connect(self._browse)
         row.addWidget(self.program, 1)
         row.addWidget(browse)
-        holder = QWidget()
-        holder.setLayout(row)
-        form.addRow("启动程序", holder)
-
-        hint = QLabel(f"演示程序位于 {demo_dir}" if demo_dir
-                      else "程序路径保存在项目中，换机器后可重新选择")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color:#5a6b73")
-        form.addRow(hint)
+        form.addRow("本机程序", row)
+        form.addRow(text_label("录像和摄像头预览均可显示 AR 组件。只有实控时才会启动程序。", wrap=True))
         buttons = _localize(QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel),
                             "保存动作")
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
         form.addRow(buttons)
+        self.overlay.currentIndexChanged.connect(self._select_effect)
+        self._select_effect()
+
+    def _select_effect(self):
+        center = self.frameGeometry().center()
+        kind = self.overlay.currentData()
+        active = kind in EFFECTS
+        self.stage.select(kind)
+        self.stage.setVisible(active)
+        self.instructions.setVisible(active)
+        self.instructions.setText("点击或拖动调整停车位置，赛车会停留片刻再驶离。" if kind == "car" else
+                                  "点击或拖动调整位置。命中规则后启动，切换类别后恢复待机。" if kind in ("lamp", "fan") else
+                                  "点击或拖动调整位置。命中规则后显示，切换类别后消失。")
+        self.name.setPlaceholderText(EFFECTS.get(kind, "为动作起个名字"))
+        self.program.setPlaceholderText("可选，留空只显示 AR 组件" if active else "选择本机程序")
+        self.adjustSize()
+        if self.isVisible():
+            frame = self.frameGeometry()
+            frame.moveCenter(center)
+            screen = self.screen().availableGeometry()
+            frame.moveTop(max(screen.top(), min(frame.top(), screen.bottom() - frame.height() + 1)))
+            self.move(frame.topLeft())
 
     def _browse(self) -> None:
         start = self.program.text().strip()
-        directory = str(Path(start).parent) if start else str(Path.home())
+        directory = str(Path(start).parent) if start else str(self._demo_dir or Path.home())
         path, _ = QFileDialog.getOpenFileName(self, "选择要启动的程序", directory,
                                               "Windows 程序 (*.exe);;所有文件 (*)")
         if path:
             self.program.setText(path)
+            if not self._action_id and self.overlay.currentData() == "none":
+                self.overlay.setCurrentIndex(self.overlay.findData(effect_id({"exePath": path})))
 
     def _accept(self) -> None:
-        if not self.name.text().strip():
+        payload = self.payload()
+        program = payload["exePath"]
+        if not program and payload["overlay"] == "none":
+            QMessageBox.warning(self, "响应动作", "请选择一个 AR 组件或本机程序")
+            return
+        if not payload["name"]:
             QMessageBox.warning(self, "响应动作", "请填写动作名称")
             return
-        program = self.program.text().strip()
-        if not program:
-            QMessageBox.warning(self, "响应动作", "请选择要启动的程序")
-            return
-        if not Path(program).is_file():
+        if program and not Path(program).is_file():
             answer = QMessageBox.question(
                 self, "响应动作", "该文件当前不存在，仍要保存这个绑定吗？")
             if answer != QMessageBox.Yes:
@@ -131,7 +177,11 @@ class ActionDialog(QDialog):
         self.accept()
 
     def payload(self) -> dict:
-        payload = {"name": self.name.text().strip(), "exePath": self.program.text().strip()}
+        kind = self.overlay.currentData()
+        payload = {"name": self.name.text().strip() or EFFECTS.get(kind, ""),
+                   "exePath": self.program.text().strip(), "overlay": kind}
+        if kind in EFFECTS:
+            payload["overlayPosition"] = list(self.stage.position)
         if self._action_id:
             payload["actionId"] = self._action_id
         return payload
@@ -150,7 +200,7 @@ class RuleDialog(QDialog):
 
         layout = QVBoxLayout(self)
         form = QFormLayout()
-        self.kind = QComboBox()
+        self.kind = SelectBox()
         for key, label in (("pose", "单姿态"), ("state_change", "状态变化"),
                            ("sequence", "有序步骤")):
             self.kind.addItem(label, key)
@@ -169,14 +219,14 @@ class RuleDialog(QDialog):
         layout.addWidget(self.stack, 1)
 
         tail = QFormLayout()
-        self.action = QComboBox()
+        self.action = SelectBox()
         for item in project.get("actions", []):
             self.action.addItem(item["name"], item["actionId"])
         if rule is not None:
             index = self.action.findData(rule.get("actionId"))
             if index >= 0:
                 self.action.setCurrentIndex(index)
-        tail.addRow("命中后启动", self.action)
+        tail.addRow("命中后执行", self.action)
         self.enabled = QCheckBox("启用这条规则")
         self.enabled.setChecked((rule or {}).get("enabled", True))
         tail.addRow(self.enabled)
@@ -201,7 +251,7 @@ class RuleDialog(QDialog):
     def _build_pose_page(self) -> QWidget:
         page = QWidget()
         form = QFormLayout(page)
-        self.pose_class = QComboBox()
+        self.pose_class = SelectBox()
         for item in trainable_classes(self.project):
             self.pose_class.addItem(item["name"], item["classId"])
         form.addRow("识别类别", self.pose_class)
@@ -214,8 +264,8 @@ class RuleDialog(QDialog):
     def _build_state_page(self) -> QWidget:
         page = QWidget()
         form = QFormLayout(page)
-        self.state_from = QComboBox()
-        self.state_to = QComboBox()
+        self.state_from = SelectBox()
+        self.state_to = SelectBox()
         for item in self.project.get("categories", []):
             label = item["name"] + ("（空闲）" if item.get("isIdle") else "")
             self.state_from.addItem(label, item["classId"])
@@ -368,7 +418,8 @@ class SegmentDialog(QDialog):
                  create_class, parent=None):
         super().__init__(parent)
         self.setWindowTitle(f"选段与标注 · {clip.clip_id}")
-        self.setMinimumSize(780, 660)
+        self.setMinimumSize(720, 455)
+        self.resize(858, 526)
         self.clip = clip
         self.project = project
         self._create_class = create_class
@@ -378,93 +429,125 @@ class SegmentDialog(QDialog):
         self._timer.setInterval(66)
         self._timer.timeout.connect(self._advance)
 
-        layout = QVBoxLayout(self)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setSpacing(18)
+        left = QVBoxLayout()
+        left.setSpacing(12)
         self.view = QLabel()
         self.view.setAlignment(Qt.AlignCenter)
-        self.view.setMinimumHeight(360)
-        self.view.setStyleSheet("background:#101820;color:#e8f1f5")
-        layout.addWidget(self.view, 1)
-
+        self.view.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.view.setMinimumSize(240, 150)
+        self.view.setStyleSheet("background:#142038;color:#e8f1f5;border-radius:10px")
+        left.addWidget(self.view, 1)
         self.slider = QSlider(Qt.Horizontal)
-        self.slider.setRange(0, self._duration)
+        self.slider.setRange(0, int(self._duration))
         self.slider.valueChanged.connect(self._seek)
-        layout.addWidget(self.slider)
-
+        self.slider.setAccessibleName("录像位置")
+        left.addWidget(self.slider)
         info = QHBoxLayout()
-        self.time_label = QLabel("0.00 秒")
-        info.addWidget(self.time_label)
-        info.addStretch(1)
         self.play = QPushButton("播放")
         self.play.setCheckable(True)
         self.play.toggled.connect(self._toggle_play)
+        self.time_label = text_label("")
         info.addWidget(self.play)
-        layout.addLayout(info)
-
-        form = QFormLayout()
-        bounds = QHBoxLayout()
+        info.addStretch(1)
+        info.addWidget(self.time_label)
+        left.addLayout(info)
+        layout.addLayout(left, 1)
+        controls = QWidget()
+        controls.setFixedWidth(310)
+        layout.addWidget(controls)
+        side = QVBoxLayout(controls)
+        side.setContentsMargins(0, 0, 0, 0)
+        side.setSpacing(9)
+        side.addWidget(text_label("确认示范片段", "title"))
+        side.addWidget(text_label("默认使用整段录像。拖动进度条，可只保留动作清晰的部分。", wrap=True))
         self.start = QDoubleSpinBox()
         self.end = QDoubleSpinBox()
-        for box in (self.start, self.end):
+        self.end.setAccessibleName("终点")
+        self.start.setAccessibleName("起点")
+        for box, caption in ((self.start, "设为起点"), (self.end, "设为终点")):
             box.setRange(0.0, self._duration / 1000.0)
-            box.setDecimals(2)
+            box.setDecimals(3)
             box.setSingleStep(0.1)
             box.setSuffix(" 秒")
+            marker = button(caption, lambda checked=False, b=box: b.setValue(self.slider.value() / 1000.0))
+            marker.setAutoDefault(False)
+            bounds = QHBoxLayout()
+            bounds.addWidget(box, 1)
+            bounds.addWidget(marker)
+            side.addLayout(bounds)
         self.end.setValue(self._duration / 1000.0)
-        mark_start = QPushButton("用当前位置作起点")
-        mark_end = QPushButton("用当前位置作终点")
-        mark_start.clicked.connect(lambda: self.start.setValue(self.slider.value() / 1000.0))
-        mark_end.clicked.connect(lambda: self.end.setValue(self.slider.value() / 1000.0))
-        bounds.addWidget(self.start)
-        bounds.addWidget(mark_start)
-        bounds.addSpacing(12)
-        bounds.addWidget(self.end)
-        bounds.addWidget(mark_end)
-        holder = QWidget()
-        holder.setLayout(bounds)
-        form.addRow("选段", holder)
-
-        label_row = QHBoxLayout()
-        self.label = QComboBox()
+        side.addWidget(text_label("这段画面是什么？", "strong"))
+        self.label = SelectBox()
+        self.label.setSizeAdjustPolicy(SelectBox.AdjustToMinimumContentsLengthWithIcon)
+        self.label.setMinimumContentsLength(5)
         self._reload_labels()
-        new_label = QPushButton("新建标签…")
-        new_label.clicked.connect(self._new_class)
-        label_row.addWidget(self.label, 1)
-        label_row.addWidget(new_label)
-        label_holder = QWidget()
-        label_holder.setLayout(label_row)
-        form.addRow("标签", label_holder)
-
-        self.split = QComboBox()
-        self.split.addItem("训练集 train", "train")
-        self.split.addItem("验证集 val", "val")
-        form.addRow("样本集合", self.split)
-
+        names = QHBoxLayout()
+        names.addWidget(self.label, 1)
+        names.addWidget(button("新建标签", self._new_class))
+        side.addLayout(names)
+        self.split = SelectBox()
+        self.split.addItem("用于训练", "train")
+        self.split.addItem("用于验证", "val")
         self.sample = QDoubleSpinBox()
         self.sample.setRange(0.5, 30.0)
         self.sample.setValue(6.0)
         self.sample.setSuffix(" 帧/秒")
-        form.addRow("抽帧频率", self.sample)
-        layout.addLayout(form)
-
-        hint = QLabel("导出的 JPEG 会被后端复制到项目的 samples/ 目录；"
-                      "同一片段内重复导入的帧不会重复计数。")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color:#5a6b73")
-        layout.addWidget(hint)
-
-        buttons = _localize(QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel),
-                            "导出并导入")
+        self.advanced = button("样本设置", self._toggle_options, "settings", "link")
+        side.addWidget(self.advanced, 0, Qt.AlignLeft)
+        self.options = QWidget()
+        options = QHBoxLayout(self.options)
+        options.setContentsMargins(0, 0, 0, 0)
+        options.addWidget(self.split, 1)
+        options.addWidget(self.sample)
+        side.addWidget(self.options)
+        self.options.hide()
+        self.notice = text_label("", "fine", wrap=True)
+        side.addWidget(self.notice)
+        self.start.valueChanged.connect(self._describe)
+        self.end.valueChanged.connect(self._describe)
+        self.split.currentIndexChanged.connect(self._describe)
+        self.sample.valueChanged.connect(self._describe)
+        self._describe()
+        side.addStretch()
+        buttons = _localize(QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel), "保存标注")
         buttons.accepted.connect(self._accept)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        side.addWidget(buttons)
         self._seek(0)
+
+    def lock_split(self, split):
+        if split in ("train", "val"):
+            self.split.setCurrentIndex(self.split.findData(split))
+            self.split.setEnabled(False)
+            self.split.setToolTip("同一条原片的所有选段需使用相同的样本集合。")
+            self._describe()
+
+    def _toggle_options(self):
+        self.options.setVisible(self.options.isHidden())
+
+    def _describe(self):
+        seconds = self.end.value() - self.start.value()
+        self.notice.setText(f"{seconds:.2f} 秒  ·  {self.split.currentText()}  ·  {self.sample.value():g} 帧/秒"
+                            if seconds > 0 else "终点必须晚于起点，请调整选段。")
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._seek(self.slider.value())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.isVisible() and hasattr(self, "slider"):
+            self._seek(self.slider.value())
 
     # --- 预览 ---
     def _reload_labels(self) -> None:
         current = self.label.currentData() if self.label.count() else None
         self.label.clear()
         for item in self.project.get("categories", []):
-            text = item["name"] + ("（空闲）" if item.get("isIdle") else "")
+            text = item["name"]
             self.label.addItem(text, item["classId"])
         if current:
             index = self.label.findData(current)
@@ -477,12 +560,13 @@ class SegmentDialog(QDialog):
         if bgr is None:
             self.view.setText("该时间点没有可解码的画面")
             return
-        width = max(320, self.view.width() - 8)
-        self.view.setPixmap(_pixmap_from_bgr(bgr, width, max(240, self.view.height() - 8)))
+        self.view.setPixmap(_pixmap_from_bgr(bgr, self.view.width() - 4, self.view.height() - 4))
 
     def _toggle_play(self, playing: bool) -> None:
         self.play.setText("暂停" if playing else "播放")
         if playing:
+            if self.slider.value() >= self._duration:
+                self.slider.setValue(0)
             self._timer.start()
         else:
             self._timer.stop()
@@ -524,6 +608,11 @@ class SegmentDialog(QDialog):
                 "split": self.split.currentData(),
                 "sample_hz": self.sample.value()}
 
+    def done(self, result) -> None:
+        self._timer.stop()
+        self.reader.close()
+        super().done(result)
+
     def closeEvent(self, event) -> None:
         self._timer.stop()
         self.reader.close()
@@ -536,19 +625,22 @@ class CorrectionDialog(QDialog):
     def __init__(self, event: dict, project: dict, parent=None):
         super().__init__(parent)
         self.setWindowTitle("纠正这次触发")
-        self.setMinimumSize(760, 560)
+        self.setMinimumSize(690, 430)
+        self.resize(790, 540)
         self.project = project
         self._rows: List[dict] = []
         self._frames = _unique_keyframes(event.get("keyframes") or [])
 
         layout = QVBoxLayout(self)
-        header = QLabel(
-            f"事件 {event.get('eventId', '?')} · 帧 {event.get('frameId', '?')} · "
-            f"{_seconds(event.get('tMs'))} · "
-            f"规则 {RULE_TYPE_LABELS.get(str(event.get('ruleType')), event.get('ruleType', '—'))} · "
-            f"{event.get('launchResult', '—')}")
-        header.setStyleSheet("font-weight:600")
-        layout.addWidget(header)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(12)
+        headline = QHBoxLayout()
+        title = class_name(project, event.get("classId")) if event.get("classId") else "动作"
+        headline.addWidget(text_label(f"纠正「{title}」的识别结果", "title"), 1)
+        self.jump = button("定位触发帧", self._jump_to_trigger, "focus", "link")
+        headline.addWidget(self.jump)
+        self.trigger = None
+        layout.addLayout(headline)
 
         if not self._frames:
             note = QLabel(event.get("message") or "该事件没有可回看的关键帧，请重新演示后再回标。")
@@ -556,39 +648,64 @@ class CorrectionDialog(QDialog):
             note.setStyleSheet("color:#a05000")
             layout.addWidget(note)
         else:
-            hint = QLabel("触发帧默认沿用原标签，其余帧默认不修改；选择「舍弃」会把该帧从训练集移除。")
-            hint.setWordWrap(True)
-            hint.setStyleSheet("color:#5a6b73")
-            layout.addWidget(hint)
-            form = QFormLayout()
+            layout.addWidget(text_label("为清晰的画面选择正确类别，模糊画面可舍弃。触发帧默认沿用原标签。", wrap=True))
+            self.scroll = QScrollArea()
+            self.scroll.setWidgetResizable(True)
+            content = QWidget()
+            self.scroll.setWidget(content)
+            rows = QVBoxLayout(content)
+            rows.setContentsMargins(0, 0, 8, 0)
             for frame in self._frames:
-                form.addRow(self._build_row(frame, event))
-            layout.addLayout(form)
+                holder = self._build_row(frame, event)
+                rows.addWidget(holder)
+                if frame.get("stage") == "trigger":
+                    self.trigger = holder
+                    holder.setObjectName("trigger")
+                    holder.setStyleSheet("QWidget#trigger {background:#e5ecff;border-radius:9px;}")
+            rows.addStretch()
+            layout.addWidget(self.scroll, 1)
+        self.jump.setVisible(self.trigger is not None)
 
         buttons = _localize(QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel),
                             "提交修正")
+        buttons.button(QDialogButtonBox.Ok).setEnabled(bool(self._frames))
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self, self._jump_to_trigger)
+
+    def _jump_to_trigger(self):
+        if self.trigger is not None:
+            self.scroll.ensureWidgetVisible(self.trigger, 0, 72)
+
     def _build_row(self, frame: dict, event: dict) -> QWidget:
         row = QHBoxLayout()
         thumb = QLabel()
-        thumb.setFixedSize(180, 135)
+        thumb.setFixedSize(148, 111)
+        thumb.setAlignment(Qt.AlignCenter)
         thumb.setStyleSheet("background:#101820")
         image = read_image(Path(frame["path"])) if frame.get("path") else None
         if image is not None:
-            thumb.setPixmap(_pixmap_from_bgr(image, 180, 135))
+            thumb.setPixmap(_pixmap_from_bgr(image, 148, 111))
         row.addWidget(thumb)
 
-        row.addWidget(QLabel(f"{_stage_label(frame.get('stage'))}·帧 {frame.get('frameId', '?')}"))
+        caption = f"{_stage_label(frame.get('stage'))} · 帧 {frame.get('frameId', '?')}"
+        if frame.get("tMs") is not None:
+            caption += " · " + _seconds(frame["tMs"])
+        if frame.get("top1ClassId") and frame.get("score") is not None:
+            caption += f"\n预测 {class_name(self.project, frame['top1ClassId'])}  {frame['score']:.1%}"
+        row.addWidget(text_label(caption, "muted", wrap=True), 2)
 
-        combo = QComboBox()
+        combo = SelectBox()
+        combo.setMinimumWidth(142)
+        combo.setSizeAdjustPolicy(SelectBox.AdjustToMinimumContentsLengthWithIcon)
         combo.addItem("不修改", SKIP)
         combo.addItem("舍弃这一帧", None)
         for item in self.project.get("categories", []):
-            combo.addItem(item["name"] + ("（空闲）" if item.get("isIdle") else ""),
-                          item["classId"])
+            combo.addItem(item["name"], item["classId"])
         default = event.get("classId") if frame.get("stage") == "trigger" else SKIP
         index = combo.findData(default)
         combo.setCurrentIndex(index if index >= 0 else 0)

@@ -7,9 +7,11 @@
 
 import os
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -444,12 +446,415 @@ class WindowSmokeTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         from frontend.app import build_window
+        from PySide6.QtCore import QSettings
 
         self.tmp = Path(temporary.name)
+        prefs = QSettings(str(self.tmp / "window.ini"), QSettings.IniFormat)
+        settings = patch("frontend.window.QSettings", return_value=prefs)
+        settings.start()
+        self.addCleanup(settings.stop)
         self.window, self.service = build_window(root=self.tmp / "projects",
                                                  model_dir=self.tmp / "models",
                                                  autoconnect=False)
         self.addCleanup(self.window.close)
+
+    def pump(self, condition):
+        deadline = time.monotonic() + 5
+        while not condition() and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(.01)
+        self.assertTrue(condition())
+
+    def submit(self, callback, setup=lambda dialog: None):
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QDialogButtonBox
+        errors = []
+
+        def click():
+            dialog = self.app.activeModalWidget()
+            try:
+                setup(dialog)
+                dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.Ok).click()
+            except Exception as exc:
+                errors.append(exc)
+                dialog.reject()
+
+        QTimer.singleShot(0, click)
+        callback()
+        self.assertFalse(errors, errors)
+
+    def test_welcome_project_choices_and_default_name(self):
+        w = self.window
+        w.show()
+        self.app.processEvents()
+        self.assertEqual(w.pages.currentWidget(), w.welcome)
+        self.assertFalse(w.project_box.isVisible())
+        self.submit(w.welcome.blank.click)
+        self.assertEqual([c["name"] for c in self.service.project["categories"]], ["空闲"])
+        self.assertEqual(w.pages.currentWidget(), w.workspace)
+        self.assertTrue(w.teach.import_button.isEnabled())
+        self.assertFalse(w.teach.record_button.isEnabled())
+        self.assertFalse(w.training.train.isEnabled())
+        self.submit(w.new_button.click)
+        self.assertEqual(w.teach.targets.rowCount(), 4)
+        first = self.service.project["name"]
+        self.submit(w.new_button.click)
+        self.assertNotEqual(self.service.project["name"], first)
+
+    def test_action_dialog_places_overlay_without_program(self):
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtTest import QTest
+
+        w = self.window
+        self.service.create_project("AR 演示", FULL_FRAME)
+        w.preview.set_frame(np.zeros((240, 320, 3), np.uint8))
+
+        def choose(dialog):
+            dialog.overlay.setCurrentIndex(dialog.overlay.findData("lamp"))
+            self.app.processEvents()
+            rect = dialog.stage._bounds()
+            point = QPoint(round(rect.x() + rect.width() / 4), round(rect.center().y()))
+            QTest.mouseClick(dialog.stage, Qt.LeftButton, Qt.NoModifier, point)
+
+        self.submit(w.rules.add_action.click, choose)
+        action, = self.service.project["actions"]
+        self.assertEqual(action["name"], "阅读台灯")
+        self.assertEqual(action["exePath"], "")
+        self.assertAlmostEqual(action["overlayPosition"][0], .25, delta=.01)
+        self.assertAlmostEqual(action["overlayPosition"][1], .50, delta=.01)
+        self.assertEqual(w.rules.actions.item(0, 2).text(), "就绪")
+        self.submit(w.rules.edit_action.click)
+        self.assertEqual(self.service.project["actions"], [action])
+
+    def test_lamp_uses_the_event_and_confirmed_state_not_a_single_frame(self):
+        from backend.launcher import Launcher
+        w = self.window
+        self.service.create_project("演示", FULL_FRAME, preset=True)
+        project = self.service.project
+        w.preview.reset_effects(project)
+        lamp = w.preview.effects.items["act_0002"]
+        w.preview.effects.observe({"stableClassId": "cls_0004", "confirmed": True})
+        self.assertIsNone(lamp.started)
+        launch = Launcher().launch(project["actions"][1], preview=True)
+        row = event_row(project, {"classId": "cls_0004", "actionId": "act_0002", "launch": launch})
+        row["projectId"] = project["projectId"]
+        w._on_event(row)
+        self.assertIn("阅读台灯", w.events.item(0, 5).text())
+        self.assertIn("未启动程序", w.events.item(0, 6).text())
+        lamp = w.preview.effects.items["act_0002"]
+        self.assertIsNotNone(lamp.started)
+        w.preview.effects.observe({"stableClassId": "cls_0003", "confirmed": False})
+        self.assertIsNotNone(lamp.started)
+        w.preview.effects.observe({"stableClassId": "cls_0003", "confirmed": True})
+        self.assertIsNone(lamp.started)
+        w._on_session_changed("")
+        self.assertFalse(w.preview.effects.items)
+
+    def test_all_ar_effects_only_paint_over_video(self):
+        from backend.overlays import EFFECTS
+        from frontend.preview import PreviewWidget
+        view = PreviewWidget()
+        raw = np.full((160, 160, 3), 125, dtype=np.uint8)
+        view.resize(640, 320)
+        view.set_frame(raw)
+        original = view.snapshot()
+        blank = view.grab().toImage()
+        margin = round(view._display_rect().left() * blank.devicePixelRatio())
+        self.assertGreater(margin, 0)
+        for kind in EFFECTS:
+            with self.subTest(kind=kind):
+                view.reset_effects()
+                view.effects.trigger({"overlay": kind, "actionId": "one", "classId": "test",
+                                      "overlayPosition": [.25, .5], "result": "OVERLAY"})
+                view.effects.items["one"].started -= 1.5
+                rendered = view.grab().toImage()
+                self.assertNotEqual(rendered, blank)
+                self.assertEqual(rendered.copy(0, 0, margin, blank.height()),
+                                 blank.copy(0, 0, margin, blank.height()))
+                self.assertEqual(view.snapshot(), original)
+                self.assertTrue((raw == 125).all())
+                if kind == "car":
+                    view.effects.items["one"].started -= 4
+                    self.assertEqual(view.grab().toImage(), blank)
+        view.clear_frame()
+        self.assertFalse(view.effects.items)
+
+    def test_no_stale_feedback_after_project_change_or_failed_launch(self):
+        w = self.window
+        self.service.create_project("原项目", FULL_FRAME, preset=True)
+        w.preview.reset_effects(self.service.project)
+        self.assertTrue(w.preview.effects.items)
+        self.service.create_project("新项目", FULL_FRAME)
+        self.assertFalse(w.preview.effects.items)
+        w.preview.effects.trigger({"overlay": "like", "result": "FAILED"})
+        self.assertFalse(w.preview.effects.items)
+
+    def test_import_selects_label_and_advances_to_missing_class(self):
+        w = self.window
+        self.service.create_project("用户示范", FULL_FRAME)
+        self.service.add_class("手掌")
+        teach = w.teach
+        teach.targets.setCurrentCell(1, 0)
+        video = synthetic_video(self.tmp / "demo.avi", frames=30)
+
+        def first(dialog):
+            self.assertEqual(dialog.label.currentData(), "cls_0002")
+            self.assertTrue(dialog.options.isHidden())
+            dialog.end.setValue(1)
+
+        with patch("frontend.window.QFileDialog.getOpenFileName", return_value=(str(video), "")):
+            self.submit(teach.import_button.click, first)
+        self.pump(lambda: not w._importing)
+        self.assertEqual(teach.target, "cls_0001")
+        self.assertFalse(teach.ready)
+        self.assertIn("空闲", w.training.samples_label.text())
+
+        def second(dialog):
+            self.assertEqual(dialog.label.currentData(), "cls_0001")
+            self.assertFalse(dialog.split.isEnabled())
+            self.assertEqual(dialog.split.currentData(), "train")
+            dialog.start.setValue(1.4)
+
+        self.submit(teach.segment.click, second)
+        self.pump(lambda: not w._importing)
+        self.assertTrue(teach.ready)
+        self.assertTrue(w.training.train.isEnabled())
+        teach.next_step.click()
+        self.assertEqual(w.tabs.currentWidget(), w.training)
+        self.assertIsNone(self.service.project.get("activeVersion"))
+
+    def test_recording_shortcut_opens_confirmation_for_selected_label(self):
+        from PySide6.QtCore import QTimer
+        w = self.window
+        self.service.create_project("录制后标注", FULL_FRAME, preset=True)
+        self.service.source = VideoSource(synthetic_video(self.tmp / "demo.avi", frames=70)).start()
+        w._refresh_start_button()
+        w.teach.targets.setCurrentCell(2, 0)
+        w.teach.record_button.click()
+        self.assertTrue(self.service.is_recording)
+        self.assertFalse(w.teach.import_button.isEnabled())
+        self.assertFalse(w.project_box.isEnabled())
+        w.tabs.setCurrentWidget(w.rules)
+        self.assertFalse(w.quick_stop.isHidden())
+        seen = []
+
+        def close_segment():
+            dialog = self.app.activeModalWidget()
+            if dialog:
+                seen.append(dialog.label.currentData())
+                dialog.reject()
+
+        timer = QTimer(w)
+        timer.timeout.connect(close_segment)
+        timer.start(30)
+        self.addCleanup(timer.stop)
+        QTimer.singleShot(450, w.quick_stop.click)
+        self.pump(lambda: bool(seen))
+        self.assertEqual(seen, ["cls_0003"])
+        self.assertFalse(w._recording)
+        self.assertEqual(w.teach.clips.count(), 1)
+        self.assertEqual(self.service.sample_summary()["frames"], 0)
+        self.assertTrue(w.project_box.isEnabled())
+
+    def test_missing_sample_and_version_selection_across_retraining(self):
+        w = self.window
+        self.service.create_project("训练导航", FULL_FRAME, preset=True)
+        w.tabs.setCurrentWidget(w.training)
+        self.assertFalse(w.training.train.isEnabled())
+        w.training.back.click()
+        self.assertEqual(w.tabs.currentWidget(), w.teach)
+        baseline = {"versionId": "ver_0001", "active": True}
+        candidate = {"versionId": "ver_0002", "active": False}
+        w._on_versions([baseline])
+        w._on_training_event({"type": "finished", "result": {"versionId": "ver_0002"}})
+        self.service.busyChanged.emit()
+        w._on_versions([baseline, candidate])
+        self.assertEqual(w.training.selected, candidate)
+        self.assertFalse(w.training.preview_version.isEnabled())
+        self.assertTrue(w.training.activate.isEnabled())
+        w.training.versions.setCurrentCell(1, 0)
+        w._on_versions([baseline, candidate])
+        self.assertEqual(w.training.selected, baseline)
+        self.assertFalse(w.training.activate.isEnabled())
+
+    def test_candidate_requires_explicit_activation_after_preview(self):
+        w = self.window
+        self.service.create_project("试用模型", FULL_FRAME, preset=True)
+        self.service.source = Mock(live=True)
+        w._on_versions([{"versionId": "ver_0002", "active": False}])
+        w.tabs.setCurrentWidget(w.training)
+        with patch.object(self.service.bridge, "start_session", return_value="preview"), \
+                patch.object(self.service.bridge, "session_info", return_value={"versionId": "ver_0002"}), \
+                patch.object(self.service.bridge, "stop_session"), \
+                patch.object(self.service, "_start_inference"), \
+                patch.object(self.service, "activate_version") as activate:
+            w.training.preview_version.click()
+            self.pump(lambda: self.service.session_id == "preview")
+            self.assertEqual(w.tabs.currentWidget(), w.control)
+            self.assertTrue(w.quick_stop.isHidden())
+            w.tabs.setCurrentWidget(w.teach)
+            self.assertFalse(w.quick_stop.isHidden())
+            w.quick_stop.click()
+            activate.assert_not_called()
+            self.assertFalse(w.control.enable_trial.isHidden())
+            w.control.enable_trial.click()
+            activate.assert_called_once_with("ver_0002")
+
+    def test_narrow_window_history_and_reset(self):
+        from PySide6.QtCore import QPoint
+        w = self.window
+        self.service.create_project("小屏", FULL_FRAME, preset=True)
+        w.resize(900, 560)
+        w.show()
+        self.app.processEvents()
+        self.assertTrue(w.events.isHidden())
+        w._append_event({"eventId": "evt_0001", "className": "竖拇指", "result": "PREVIEW"})
+        self.assertEqual(w.events.currentRow(), 0)
+        w.history.click()
+        self.app.processEvents()
+        self.assertTrue(w.events.isVisible())
+        bottom = w.preview.mapTo(w, QPoint(0, w.preview.height())).y()
+        self.assertLessEqual(bottom, w.roi_label.mapTo(w, QPoint(0, 0)).y())
+        self.service.create_project("另一个项目", FULL_FRAME)
+        self.assertTrue(w.events.isHidden())
+        self.assertTrue(w.correct_button.isHidden())
+        self.assertEqual(w.events.rowCount(), 0)
+
+    def test_submit_all_dialogs_and_scroll_corrections(self):
+        from PySide6.QtWidgets import QScrollArea
+        self.submit(self.window._new_project, lambda d: d.name.setText("教室"))
+        project = self.service.project
+        self.assertEqual([c["name"] for c in project["categories"]],
+                         ["空闲", "竖拇指", "书合上", "书摊开"])
+        self.assertEqual([r["type"] for r in project["rules"]], ["pose", "state_change"])
+        self.assertTrue(all(Path(a["exePath"]).is_absolute() for a in project["actions"]))
+        self.submit(lambda: self.window._edit_action(project["actions"][0]),
+                    lambda d: d.name.setText("新的反馈"))
+        self.assertEqual(self.service.project["actions"][0]["name"], "新的反馈")
+        self.submit(lambda: self.window._edit_rule(project["rules"][0]),
+                    lambda d: d.enabled.setChecked(False))
+        self.assertFalse(self.service.project["rules"][0]["enabled"])
+        clip = self.service.register_clip(synthetic_video(self.tmp / "input.avi"))
+        self.submit(lambda: self.window._open_segment(clip))
+        self.pump(lambda: self.service.sample_summary()["frames"] > 0)
+        self.window._append_event({"eventId": "evt_0001"})
+        self.window.events.selectRow(0)
+        event = {"eventId": "evt_0001", "classId": "cls_0002", "keyframes": [
+            {"frameId": i, "stage": "trigger" if i == 15 else "before"} for i in range(25)]}
+
+        def correct(dialog):
+            self.assertIsNotNone(dialog.findChild(QScrollArea))
+            self.assertLess(dialog.minimumSizeHint().height(), 900)
+            trigger = next(row for row in dialog._rows if row["frameId"] == 15)
+            combo = trigger["combo"]
+            combo.setCurrentIndex(combo.findData("cls_0001"))
+
+        with patch.object(self.service, "get_event", return_value=event), \
+                patch.object(self.service, "correct_frames") as save:
+            self.submit(self.window._correct_event, correct)
+            save.assert_called_once_with("evt_0001", {15: "cls_0001"})
+
+    def test_single_project_reopens_and_switching_clears_rows(self):
+        from frontend.app import build_window
+        project = self.service.create_project("重开", FULL_FRAME)
+        window, service = build_window(root=self.service.root, autoconnect=False)
+        self.addCleanup(window.close)
+        self.assertEqual(service.project["projectId"], project["projectId"])
+        window._append_event({"eventId": "evt_0001"})
+        second = service.create_project("另一个", FULL_FRAME)
+        self.assertEqual(window.events.rowCount(), 0)
+        self.assertEqual(window.project_box.currentData(), second["projectId"])
+        window.project_box.setCurrentIndex(window.project_box.findData(project["projectId"]))
+        self.assertEqual(service.project["projectId"], project["projectId"])
+
+    def test_cancel_camera_start_during_video_switch(self):
+        self.service.create_project("切换", FULL_FRAME)
+        ready, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def start(*args, **kwargs):
+            ready.set()
+            release.wait(3)
+            return "cancelled"
+
+        self.service.source = Mock(live=True)
+        with patch.object(self.service.bridge, "start_session", side_effect=start), \
+                patch.object(self.service.bridge, "stop_session") as stop, \
+                patch.object(self.service, "_start_inference") as infer:
+            self.assertTrue(self.service.start_control())
+            self.assertTrue(ready.wait(2))
+            self.service.connect_source("video", path=synthetic_video(self.tmp / "new.avi"))
+            self.pump(lambda: isinstance(self.service.source, VideoSource))
+            release.set()
+            self.pump(lambda: stop.called)
+            stop.assert_called_once_with("cancelled")
+            infer.assert_not_called()
+            self.assertIsNone(self.service.session_id)
+
+    def test_camera_preview_and_mutual_exclusion(self):
+        self.service.create_project("预览", FULL_FRAME)
+        self.service.source = Mock(live=True)
+        self.service._record_stop = threading.Event()
+        self.assertFalse(self.service.start_control())
+        self.service._record_stop = None
+        self.service._training_task = "training"
+        self.assertFalse(self.service.start_control())
+        self.service._training_task = None
+        with patch.object(self.service.bridge, "start_session", return_value="preview") as start, \
+                patch.object(self.service.bridge, "session_info", return_value={"versionId": "ver_0002"}), \
+                patch.object(self.service.bridge, "stop_session"), \
+                patch.object(self.service, "_start_inference"):
+            self.assertTrue(self.service.start_preview("ver_0002"))
+            self.pump(lambda: self.service.session_id is not None)
+            start.assert_called_once_with(self.service.project["projectId"], "camera", "preview",
+                                          version_id="ver_0002")
+            self.assertEqual(self.service.session_mode, "preview")
+            self.service.stop_control()
+
+    def test_control_feedback_includes_stability_and_survives_stop(self):
+        from backend import store
+        from camera import Frame
+
+        project = self.service.create_project("模拟摄像头", FULL_FRAME, preset=True)
+        project["activeVersion"] = "ver_0001"
+        store.save_project(project, root=self.service.bridge.root)
+        sessions = self.service.bridge.sessions
+        engine = Mock()
+        engine.predict.return_value = {
+            "top1ClassId": "cls_0002", "score": .96, "margin": .9, "latencyMs": 3.0,
+        }
+        sessions._factory = Mock(return_value=engine)
+        sessions._launcher = Mock()
+        sessions._launcher.launch.return_value = {
+            "actionId": "act_0001", "result": "STARTED", "durationMs": 2.0,
+        }
+        start_ms = time.monotonic_ns() // 1_000_000 - 250
+
+        def next_frame(after, timeout):
+            if after >= 3:
+                time.sleep(.01)
+                raise TimeoutError
+            return Frame(after + 1, start_ms + 100 * after, np.zeros((64, 64, 3), np.uint8))
+
+        self.service.source = Mock(live=True)
+        self.service.source.wait_for_frame.side_effect = next_frame
+        self.service.source.latest.return_value = None
+        self.assertTrue(self.service.start_control())
+        self.pump(lambda: self.window.events.rowCount() == 1)
+        sid = self.service.session_id
+        self.service.stop_control()
+        summary = self.service.bridge.performance(sid)
+        self.assertEqual(summary["feedback"]["count"], 1)
+        self.assertGreaterEqual(summary["feedback"]["p95Ms"], 250)
+        self.assertEqual(summary["launch"]["p95Ms"], 2.0)
+        self.assertEqual(summary["p95Ms"], 3.0)
+
+    def test_record_to_eof_saves_clip(self):
+        self.service.create_project("示教", FULL_FRAME)
+        self.service.source = VideoSource(synthetic_video(self.tmp / "label.avi"), speed=4).start()
+        self.service.start_recording()
+        self.pump(lambda: len(self.service.clips()) == 1)
+        self.assertGreater(self.service.clips()[0].duration_ms, 0)
 
     def test_project_creation_fills_panels(self):
         project = self.service.create_project("界面联调", (0.2, 0.1, 0.9, 0.85))

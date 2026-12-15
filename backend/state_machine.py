@@ -35,6 +35,7 @@ class StabilityFilter:
         self._candidate = None
         self._count = 0
         self._last_ms = None
+        self._since = None
 
     @property
     def stable_class_id(self):
@@ -54,9 +55,11 @@ class StabilityFilter:
             else:
                 self._candidate = class_id
                 self._count = 1
+                self._since = t_ms
         else:
             self._candidate = None
             self._count = 0
+            self._since = None
 
         self._last_ms = t_ms
         if self._candidate is not None and self._count >= self._stable_frames:
@@ -67,5 +70,7 @@ class StabilityFilter:
             "stableChanged": self._stable != previous,
             "candidateClassId": self._candidate,
             "candidateFrames": self._count,
+            "candidateStartMs": self._since,
+            "confirmed": self._count >= self._stable_frames,
             "uncertain": self._candidate is None,
         }

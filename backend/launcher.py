@@ -10,6 +10,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from backend.overlays import DEFAULT_POSITION, EFFECTS, effect_id
+
 logger = logging.getLogger(__name__)
 
 
@@ -20,16 +22,21 @@ class Launcher:
         self._lock = threading.Lock()
 
     def launch(self, action, *, preview=False):
-        """返回 ``STARTED / ALREADY_RUNNING / PREVIEW / FAILED`` 结果。"""
+        """返回程序启动结果、仅画面反馈 OVERLAY 或预览 PREVIEW。"""
         summary = {
             "actionId": action.get("actionId"),
             "name": action.get("name"),
             "exePath": action.get("exePath"),
         }
+        effect = effect_id(action)
+        if effect in EFFECTS:
+            summary.update(overlay=effect, overlayPosition=list(action.get("overlayPosition", DEFAULT_POSITION)))
         if preview:
             return {**summary, "result": "PREVIEW"}
 
         exe_path = action.get("exePath")
+        if not exe_path and effect in EFFECTS:
+            return {**summary, "result": "OVERLAY"}
         exe = Path(exe_path) if exe_path else None
         if exe is None or not exe.is_file():
             return {**summary, "result": "FAILED", "reason": f"程序文件缺失：{exe_path}"}

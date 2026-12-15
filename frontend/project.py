@@ -4,12 +4,14 @@
 显示与提交前自检用的小函数，不持有状态、也不落盘，避免与乙的实现重复。
 
 字段约定见 ``backend/project.schema.json``：
-``categories[{classId, name, isIdle}]``、``actions[{actionId, name, exePath}]``、
+``categories[{classId, name, isIdle}]``、``actions[{actionId, name, exePath?, overlay?, overlayPosition?}]``、
 ``rules[pose | state_change | sequence]``、``counters``、``activeVersion``。
 """
 
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+from backend.overlays import DEFAULT_POSITION, EFFECTS, effect_id, program_missing
 
 RULE_TYPE_LABELS = {
     "pose": "单姿态",
@@ -68,11 +70,14 @@ def action_name(project: Optional[dict], action_id: Optional[str]) -> str:
 
 def missing_action_ids(project: Optional[dict]) -> List[str]:
     """程序文件缺失的动作；换机器后界面据此提示重新选择。"""
-    missing = []
-    for item in (project or {}).get("actions", []):
-        if not Path(item.get("exePath", "")).is_file():
-            missing.append(item["actionId"])
-    return missing
+    return [item["actionId"] for item in (project or {}).get("actions", []) if program_missing(item)]
+
+
+def action_target(action):
+    """动作列表和触发记录共用的反馈名称。"""
+    effect = EFFECTS.get(effect_id(action))
+    program = Path(action.get("exePath") or "").name
+    return " + ".join(filter(None, (effect, program))) or "—"
 
 
 def rule_summary(project: Optional[dict], rule: dict) -> str:
@@ -152,6 +157,8 @@ def prediction_text(project: Optional[dict], result: Optional[dict]) -> Tuple[st
     top = result.get("top1ClassId")
     score = float(result.get("score") or 0.0)
     margin = float(result.get("margin") or 0.0)
+    if result.get("uncertain"):
+        return "UNCERTAIN", True, f"置信度不足（{score:.2f}），请调整取景"
     if stable:
         detail = f"稳定 · 当前帧 {class_name(project, top)} {score:.2f}（领先 {margin:.2f}）"
         return class_name(project, stable), False, detail
@@ -167,7 +174,12 @@ def event_row(project: Optional[dict], event: dict) -> dict:
     """乙的事件字典 → 界面一行所需的字段。"""
     launch = event.get("launch") or {}
     return {
+        "actionId": event.get("actionId") or launch.get("actionId"),
+        "overlay": launch.get("overlay", "none"),
+        "overlayPosition": launch.get("overlayPosition", DEFAULT_POSITION),
+        "target": action_target({"exePath": launch.get("exePath"), "overlay": launch.get("overlay", "none")}),
         "eventId": event.get("eventId", ""),
+        "source": event.get("source"),
         "tMs": event.get("tMs", 0),
         "classId": event.get("classId"),
         "className": class_name(project, event.get("classId")),
@@ -180,8 +192,13 @@ def event_row(project: Optional[dict], event: dict) -> dict:
 
 
 def describe_launch(row: dict) -> str:
-    """事件表里的人类可读结果（README §5.2 的四种反馈）。"""
+    """区分画面反馈和本机程序的实际执行结果。"""
     result = row.get("result")
+    overlay = EFFECTS.get(row.get("overlay"))
+    if result == "OVERLAY":
+        return f"已触发{overlay or '画面反馈'}"
+    if result == "PREVIEW" and overlay:
+        return f"预览{overlay}" + ("（未启动程序）" if row.get("program") else "")
     if result == "STARTED":
         return f"已启动 {row.get('actionName')}"
     if result == "ALREADY_RUNNING":

@@ -17,8 +17,10 @@ logger = logging.getLogger(__name__)
 
 
 class TrainingService:
-    def __init__(self, listener=None, *, root=None, model_dir=None, trainer=None, extractor=None):
+    def __init__(self, listener=None, *, root=None, model_dir=None, trainer=None, extractor=None,
+                 allow_unvalidated=False):
         self._listener = listener
+        self._allow_unvalidated = allow_unvalidated
         self._root = root
         self._model_dir = model_dir
         self._trainer = trainer
@@ -98,7 +100,7 @@ class TrainingService:
             self._emit(task_id, {"type": "stage", "stage": "training"})
             outcome = training.train_head(
                 project_id, root=self._root, model_dir=self._model_dir,
-                trainer=self._trainer,
+                trainer=self._trainer, allow_unvalidated=self._allow_unvalidated,
                 progress=lambda epoch, total, logs: self._emit(task_id, {
                     "type": "epoch", "epoch": epoch, "epochs": total, **(logs or {}),
                 }),

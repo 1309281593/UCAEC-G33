@@ -99,11 +99,16 @@ class StoreTests(unittest.TestCase):
         cases.append(("不能相同", same_state))
 
         repeat_step = self.sample()
-        repeat_step["rules"][3]["classIds"] = ["cls_0005", "cls_0005", "cls_0007"]
+        repeat_step["rules"].append({
+            "ruleId": "rul_0003", "type": "sequence", "enabled": True,
+            "actionId": "act_0001", "stepTimeoutMs": 2000,
+            "classIds": ["cls_0002", "cls_0002", "cls_0004"],
+        })
+        repeat_step["counters"]["rule"] = 4
         cases.append(("相邻步骤不能相同", repeat_step))
 
         small_counter = self.sample()
-        small_counter["counters"]["category"] = 7
+        small_counter["counters"]["category"] = 4
         cases.append(("counters.category", small_counter))
 
         unknown_key = self.sample()

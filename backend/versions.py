@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +17,9 @@ import numpy as np
 from backend import features, store
 
 logger = logging.getLogger(__name__)
+
+# 版本落盘和最后一次实控检查共用临界区，耗时的模型加载在锁外完成。
+ACTIVATION_LOCK = threading.RLock()
 
 _VERSION_ID = re.compile(r"^ver_\d{4}$")
 
@@ -82,14 +86,28 @@ def activate_version(project_id, version_id, *, root=None, model_dir=None, selfc
     if issues:
         raise store.ProjectValidationError(issues)
 
-    project["activeVersion"] = version_id
-    store.save_project(project, root=root)
+    with ACTIVATION_LOCK:
+        project = store.load_project(project_id, root=root)
+        issues = _check_metadata(project, metadata, directory, model_dir)
+        if issues:
+            raise store.ProjectValidationError(issues)
+        project["activeVersion"] = version_id
+        store.save_project(project, root=root)
     return {
         "versionId": version_id,
         "classIds": metadata["classIds"],
         "metrics": metadata.get("metrics"),
         "featureDim": metadata["featureDim"],
     }
+
+
+def check_preview(project, version_id, *, root=None, model_dir=None):
+    """复测只读候选权重，校验文件与类别映射，不写入 activeVersion。"""
+    metadata = load_version(project["projectId"], version_id, root=root)
+    directory = store.project_dir(project["projectId"], root) / "versions" / version_id
+    issues = _check_metadata(project, metadata, directory, model_dir)
+    if issues:
+        raise store.ProjectValidationError(issues)
 
 
 def load_version(project_id, version_id, *, root=None):

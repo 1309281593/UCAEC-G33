@@ -103,7 +103,13 @@
     "action": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["actionId", "name", "exePath"],
+      "required": ["actionId", "name"],
+      "anyOf": [
+        { "required": ["exePath"], "properties": { "exePath": { "pattern": "\\S" } } },
+        { "required": ["overlay"], "properties": { "overlay": { "not": { "const": "none" } } } }
+      ],
+      "if": { "required": ["overlayPosition"] },
+      "then": { "required": ["overlay"], "properties": { "overlay": { "not": { "const": "none" } } } },
       "properties": {
         "actionId": {
           "type": "string",
@@ -117,8 +123,15 @@
         },
         "exePath": {
           "type": "string",
-          "minLength": 1,
-          "description": "用户选择的本机程序路径，保存时规范为绝对路径；启动时按 actionId 查表，cwd 取该文件所在目录。"
+          "description": "本机程序路径，只有 AR 反馈时可留空。"
+        },
+        "overlay": {
+          "enum": ["none", "lamp", "fan", "like", "car", "arrow"]
+        },
+        "overlayPosition": {
+          "description": "相对原始画面的中心坐标 [x, y]。",
+          "type": "array", "minItems": 2, "maxItems": 2,
+          "items": { "type": "number", "minimum": 0, "maximum": 1 }
         }
       }
     },

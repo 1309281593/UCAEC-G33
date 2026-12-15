@@ -35,6 +35,8 @@ class PerformanceRecorder:
                 "firstLoadMs": float(first_load_ms),
                 "latencies": [],
                 "timestamps": [],
+                "launch": [],
+                "feedback": [],
                 "startedAt": time.perf_counter() if now is None else float(now),
             }
 
@@ -46,9 +48,16 @@ class PerformanceRecorder:
             session["latencies"].append(float(latency_ms))
             session["timestamps"].append(time.perf_counter() if now is None else float(now))
 
-    def record_launch(self, duration_ms):
+    def record_launch(self, duration_ms, session_id=None):
         with self._lock:
             self._launch.append(float(duration_ms))
+            if session_id in self._sessions:
+                self._sessions[session_id]["launch"].append(float(duration_ms))
+
+    def record_feedback(self, session_id, duration_ms):
+        with self._lock:
+            if session_id in self._sessions and duration_ms >= 0:
+                self._sessions[session_id]["feedback"].append(float(duration_ms))
 
     def session_summary(self, session_id):
         with self._lock:
@@ -58,9 +67,13 @@ class PerformanceRecorder:
             values = list(session["latencies"])
             stamps = list(session["timestamps"])
             first_load = session["firstLoadMs"]
+            launches = list(session["launch"])
+            feedback = list(session["feedback"])
 
         summary = summarize(values, stamps)
         summary["firstLoadMs"] = round(first_load, 2)
+        summary["launch"] = summarize(launches)
+        summary["feedback"] = summarize(feedback)
         return summary
 
     def summary(self):
@@ -69,12 +82,14 @@ class PerformanceRecorder:
             stamps = [stamp for session in self._sessions.values() for stamp in session["timestamps"]]
             first_loads = [session["firstLoadMs"] for session in self._sessions.values()]
             launches = list(self._launch)
+            feedback = [v for session in self._sessions.values() for v in session["feedback"]]
             session_count = len(self._sessions)
 
         result = summarize(values, stamps)
         result["sessions"] = session_count
         result["firstLoadMs"] = round(max(first_loads), 2) if first_loads else 0.0
         result["launch"] = summarize(launches)
+        result["feedback"] = summarize(feedback)
         return result
 
 

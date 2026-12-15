@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import logging
 import shutil
 import threading
@@ -16,6 +17,7 @@ from pathlib import Path
 import cv2
 
 from backend import store
+from backend.jsonio import write_json
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +94,7 @@ class EventStore:
         directory.mkdir(parents=True, exist_ok=True)
 
         saved = []
+        metadata = self._frame_info(directory)
         for frame in frames:
             name = f"{frame['stage']}_{frame['frameId']}.jpg"
             ok, buffer = cv2.imencode(".jpg", frame["bgr"])
@@ -99,8 +102,19 @@ class EventStore:
                 logger.warning("关键帧编码失败：%s", name)
                 continue
             (directory / name).write_bytes(buffer.tobytes())
+            metadata[name] = {k: frame[k] for k in ("tMs", "top1ClassId", "score", "margin")
+                              if k in frame}
             saved.append(name)
+        if saved:
+            write_json(directory / "frames.json", metadata)
         return saved
+
+    @staticmethod
+    def _frame_info(directory):
+        try:
+            return json.loads((directory / "frames.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}  # 旧版事件仅有 JPEG
 
     def get_event(self, project_id, event_id, *, root=None):
         row = self._find(project_id, event_id, root=root)
@@ -110,6 +124,7 @@ class EventStore:
         directory = store.project_dir(project_id, root) / "events" / "keyframes" / event_id
         frames = []
         if directory.is_dir():
+            metadata = self._frame_info(directory)
             for path in sorted(directory.glob("*.jpg")):
                 stage, _, frame_part = path.stem.partition("_")
                 try:
@@ -117,6 +132,7 @@ class EventStore:
                 except ValueError:
                     frame_id = None
                 frames.append({
+                    **metadata.get(path.name, {}),
                     "name": path.name,
                     "stage": stage,
                     "frameId": frame_id,
@@ -139,7 +155,7 @@ class EventStore:
         now = now or datetime.now()
         removed = 0
         for entry in base.iterdir():
-            if not entry.is_dir():
+            if not entry.is_dir() or entry.is_symlink() or not _sequence_of(entry.name):
                 continue
             try:
                 modified = datetime.fromtimestamp(entry.stat().st_mtime)

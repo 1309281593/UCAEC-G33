@@ -89,8 +89,14 @@ class StateChangeRuleTests(unittest.TestCase):
     def test_scene_switch_clears_baseline(self):
         engine = RuleEngine([state_rule()], idle_class_id="IDLE")
         engine.update(0, "CLOSED", stable_changed=True)
-        engine.update(100, "IDLE", stable_changed=True)
+        engine.update(100, "OTHER", stable_changed=True)
         self.assertEqual(engine.update(200, "OPEN", stable_changed=True), [])
+
+    def test_short_idle_occlusion_keeps_baseline(self):
+        engine = RuleEngine([state_rule()], idle_class_id="IDLE")
+        engine.update(0, "CLOSED", stable_changed=True)
+        engine.update(400, "IDLE", stable_changed=True)
+        self.assertEqual(len(engine.update(900, "OPEN", stable_changed=True)), 1)
 
     def test_unrelated_state_timeout_clears_baseline(self):
         engine = RuleEngine([state_rule()], idle_class_id="IDLE")

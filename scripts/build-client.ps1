@@ -6,14 +6,24 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-python -c "import PyInstaller" 2>$null
+$python = Join-Path $PSScriptRoot 'project-python.ps1'
+& $python -c "import PyInstaller" 2>$null
 if ($LASTEXITCODE -ne 0) {
-    throw "未安装 PyInstaller，请先执行：python -m pip install pyinstaller"
+    throw "PyInstaller is missing. Run .\scripts\project-python.ps1 -m pip install pyinstaller"
 }
 
+& "$PSScriptRoot\build-demos.ps1"
 $name = "TeachableReality"
+$dist = Join-Path $root "dist\$name"
+foreach ($folder in 'data', 'results') {
+    $userFiles = Join-Path $dist $folder
+    if ((Test-Path -LiteralPath $userFiles) -and (Get-ChildItem -Force -LiteralPath $userFiles)) {
+        throw "Back up and move $userFiles before rebuilding. PyInstaller replaces the output directory."
+    }
+}
 $sep = ";"
 $data = @(
+    "backend/sample_project.json${sep}backend",
     "models${sep}models",
     "demo-programs${sep}demo-programs"
 )
@@ -28,15 +38,27 @@ $arguments = @(
     "--collect-submodules", "backend",
     "--collect-submodules", "frontend",
     "--collect-submodules", "camera",
+    "--hidden-import", "keras",
+    "--copy-metadata", "keras",
     "--collect-data", "keras",
     "--collect-data", "tensorflow"
 )
 foreach ($item in $data) { $arguments += @("--add-data", $item) }
 
-python -m PyInstaller @arguments main.py
-if ($LASTEXITCODE -ne 0) { throw "PyInstaller 构建失败" }
+# An absolute Conda interpreter alone does not put its native DLLs on PyInstaller's search path.
+$prefix = & $python -c "import sys; print(sys.prefix)"
+$bin = Join-Path $prefix 'Library\bin'
+$originalPath = $env:PATH
+try {
+    if (Test-Path -LiteralPath $bin -PathType Container) {
+        $env:PATH = "$bin;$originalPath"
+    }
+    & $python -m PyInstaller @arguments main.py
+    if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
+} finally {
+    $env:PATH = $originalPath
+}
 
-$dist = Join-Path $root "dist\$name"
 # 示例程序和模型放在主程序旁边，方便用户直接绑定、也便于替换
 Copy-Item -Recurse -Force (Join-Path $root "demo-programs") $dist
 New-Item -ItemType Directory -Force -Path (Join-Path $dist "models\mobilenetv3-small") | Out-Null

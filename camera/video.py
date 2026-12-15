@@ -10,8 +10,8 @@ import cv2
 from .stream import FULL_FRAME, crop_frame, pixel_bounds
 
 
-BASE_LABELS = ("THUMB_UP", "CUP_OPEN", "CUP_CLOSED", "IDLE")
-LABELS = BASE_LABELS + ("GESTURE_6", "GESTURE_2", "GESTURE_1")
+BASE_LABELS = ("THUMB_UP", "BOOK_CLOSED", "BOOK_OPEN", "IDLE")
+LABELS = BASE_LABELS + ("CUP_OPEN", "CUP_CLOSED", "GESTURE_6", "GESTURE_2", "GESTURE_1")
 SPLITS = ("train", "val", "test")
 
 
@@ -31,7 +31,11 @@ def record_clip(stream, path, seconds=5.0, fps=30, on_frame=None, *, stop_event=
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         pending = Path(tmp) / "recording.avi"
         # Start on a fresh capture even if the caller spent time selecting the ROI.
-        previous = stream.wait_for_frame(stream.wait_for_frame().frame_id)
+        first = stream.wait_for_frame()
+        try:
+            previous = stream.wait_for_frame(first.frame_id)
+        except EOFError:
+            previous = first
         height, width = previous.bgr.shape[:2]
         writer = cv2.VideoWriter(str(pending), cv2.VideoWriter_fourcc(*"MJPG"), fps, (width, height))
         try:
@@ -47,7 +51,12 @@ def record_clip(stream, path, seconds=5.0, fps=30, on_frame=None, *, stop_event=
                     break
                 if on_frame is not None:
                     on_frame(previous, (previous.t_ms - start_ms) / 1000)
-                current = stream.wait_for_frame(previous.frame_id)
+                try:
+                    current = stream.wait_for_frame(previous.frame_id)
+                except EOFError:
+                    # 文件源自然结束时保留最后一帧，并正常封装、登记已录制的片段。
+                    writer.write(previous.bgr)
+                    break
                 if current.bgr.shape != previous.bgr.shape:
                     raise RuntimeError("摄像头帧尺寸发生变化，请重新录制")
                 # Preserve elapsed time even when capture frequency differs from AVI fps.

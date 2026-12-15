@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import math
 import threading
 import time
 from collections import deque
@@ -15,7 +16,7 @@ from datetime import datetime
 
 import numpy as np
 
-from backend import inference, rules, store
+from backend import inference, rules, store, versions
 from backend.events import EventStore
 from backend.launcher import Launcher
 from backend.metrics import PerformanceRecorder
@@ -30,7 +31,8 @@ MODES = ("preview", "control")
 class SessionService:
     def __init__(self, *, root=None, model_dir=None, engine_factory=None,
                  stability_factory=StabilityFilter, rule_factory=None, launcher=None,
-                 event_store=None, after_frames=10, recent_frames=15, performance=None):
+                 event_store=None, after_frames=10, recent_frames=15, performance=None,
+                 evaluation=False):
         self._root = root
         self._model_dir = model_dir
         self._factory = engine_factory or _default_engine
@@ -39,13 +41,19 @@ class SessionService:
         self._launcher = launcher or Launcher()
         self._events = event_store or EventStore()
         self._performance = performance or PerformanceRecorder()
+        self._evaluation = evaluation
         self._after_frames = after_frames
         self._recent_frames = recent_frames
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._start_lock = threading.Lock()
         self._sessions = {}
         self._counter = itertools.count(1)
 
-    def start_session(self, project_id, source, mode):
+    def start_session(self, project_id, source, mode, *, version_id=None):
+        with self._start_lock:
+            return self._start_session(project_id, source, mode, version_id)
+
+    def _start_session(self, project_id, source, mode, version_id):
         """建立会话并返回会话 ID；实控只允许摄像头来源。"""
         project = store.load_project(project_id, root=self._root)
         if source not in SOURCES:
@@ -54,12 +62,20 @@ class SessionService:
             raise store.ProjectValidationError([f"模式必须是 {list(MODES)} 之一"])
         if mode == "control" and source != "camera":
             raise store.ProjectValidationError(["录像会话只能以 preview 模式运行"])
+        if self._evaluation and (source, mode) != ("replay", "preview"):
+            raise store.ProjectValidationError(["对比只能使用录像预览"])
 
-        version = project["activeVersion"]
+        if version_id is not None:
+            if mode != "preview":
+                raise store.ProjectValidationError(["指定模型版本只允许预览"])
+            versions.check_preview(project, version_id, root=self._root, model_dir=self._model_dir)
+        version = version_id or project["activeVersion"]
         if version is None:
             raise store.ProjectValidationError(["尚未启用模型，无法开始会话"])
 
         self.invalidate_project(project_id, "已开始新的会话")
+        if not self._evaluation:
+            self._events.cleanup(project_id, root=self._root)
         started = time.perf_counter()
         engine = self._factory(project_id, version, root=self._root, model_dir=self._model_dir)
         first_load_ms = (time.perf_counter() - started) * 1000
@@ -72,6 +88,9 @@ class SessionService:
                 "source": source,
                 "mode": mode,
                 "versionId": version,
+                "activeAtStart": project["activeVersion"],
+                "lastFrame": -1,
+                "lastTime": -1,
                 "status": "active",
                 "startedAt": _now(),
                 "endedAt": None,
@@ -86,8 +105,8 @@ class SessionService:
                 "actions": {item["actionId"]: item for item in project["actions"]},
                 "recent": deque(maxlen=self._recent_frames),
                 "steps": {},
-                "after": None,
-                "lock": threading.Lock(),
+                "after": {},
+                "lock": threading.RLock(),
             }
         self._performance.session_started(session_id, first_load_ms)
         return session_id
@@ -97,7 +116,7 @@ class SessionService:
         session = self._session(session_id)
         if not _is_int(frame_id) or frame_id < 0:
             raise store.ProjectValidationError(["frameId 必须是非负整数"])
-        if not _is_number(t_ms) or t_ms < 0:
+        if not _is_number(t_ms) or not math.isfinite(t_ms) or t_ms < 0:
             raise store.ProjectValidationError(["tMs 必须是非负数"])
         if (
             not isinstance(crop, np.ndarray)
@@ -108,68 +127,78 @@ class SessionService:
             or crop.shape[1] == 0
         ):
             raise store.ProjectValidationError(["crop 必须是 uint8 的三通道图像"])
+        with session["lock"]:
+            try:
+                self._check_session(session)
+                if frame_id <= session["lastFrame"] or t_ms < session["lastTime"]:
+                    raise store.ProjectValidationError(["重复帧或帧顺序错误"])
+                result = session["engine"].predict(crop)
+                self._check_session(session)
+                session["lastFrame"], session["lastTime"] = frame_id, t_ms
+                self._performance.record_frame(session_id, result["latencyMs"])
+                return self._decide(session, frame_id, t_ms, crop, result)
+            finally:
+                if session["status"] != "active":
+                    self._release(session)
+
+    def _check_session(self, session):
         if session["status"] != "active":
             raise store.ProjectError("会话已失效")
-
         project = store.load_project(session["projectId"], root=self._root)
-        if project["activeVersion"] != session["versionId"]:
+        if project["activeVersion"] != session["activeAtStart"]:
             self._close(session, "模型版本已切换")
             raise store.ProjectError("模型版本已切换，会话已失效")
 
-        with session["lock"]:
-            if session["status"] != "active":
-                raise store.ProjectError("会话已失效")
-            result = session["engine"].predict(crop)
-            self._performance.record_frame(session_id, result["latencyMs"])
-
-        if session["status"] != "active":
-            raise store.ProjectError("会话已失效")
-
+    def _decide(self, session, frame_id, t_ms, crop, result):
         stable = session["stability"].update(t_ms, result["top1ClassId"], result["score"], result["margin"])
-        session["recent"].append((frame_id, float(t_ms), crop.copy()))
-
+        frame = {"frameId": frame_id, "tMs": float(t_ms), "bgr": crop.copy(),
+                 "top1ClassId": result["top1ClassId"], "score": float(result["score"]),
+                 "margin": float(result["margin"])}
+        session["recent"].append(frame)
+        # 低置信和未满三帧的预测不能给旧的物体状态续期。
         rule_events = session["rules"].update(
             t_ms, stable["stableClassId"], stable_changed=stable["stableChanged"],
+            uncertain=not stable["confirmed"],
         )
         for hit in session["rules"].take_step_hits():
             buffer = session["steps"].setdefault(hit["ruleId"], [])
             if hit["stepIndex"] == 0:
                 buffer.clear()
-            buffer.append((hit["stepIndex"], frame_id, float(t_ms), crop.copy()))
+            buffer.append({**frame, "stage": f"step{hit['stepIndex']}"})
 
-        actions = session["actions"]
-        preview = session["mode"] != "control" or session["source"] != "camera"
-        events = []
+        self._capture_after(session, frame)
         for event in rule_events:
-            action = actions.get(event["actionId"])
-            if action is None:
-                outcome = {"actionId": event["actionId"], "result": "FAILED", "reason": "动作不存在"}
-            else:
-                outcome = self._launcher.launch(action, preview=preview)
-                if "durationMs" in outcome:
-                    self._performance.record_launch(outcome["durationMs"])
+            with self._lock, versions.ACTIVATION_LOCK:
+                self._check_session(session)
+                preview = session["mode"] != "control" or session["source"] != "camera"
+                action = session["actions"].get(event["actionId"])
+                if action is None:
+                    outcome = {"actionId": event["actionId"], "result": "FAILED", "reason": "动作不存在"}
+                else:
+                    outcome = self._launcher.launch(action, preview=preview)
+                    if not preview and "durationMs" in outcome:
+                        self._performance.record_launch(outcome["durationMs"], session["sessionId"])
             event.update({
-                "sessionId": session_id,
-                "frameId": frame_id,
-                "source": session["source"],
-                "versionId": session["versionId"],
-                "launch": outcome,
+                "sessionId": session["sessionId"], "frameId": frame_id, "source": session["source"],
+                "versionId": session["versionId"], "launch": outcome,
+                "candidateStartMs": stable["candidateStartMs"],
             })
-            events.append(event)
-            self._persist_event(session, event, frame_id, t_ms, crop)
+            if not self._evaluation:
+                self._persist_event(session, event, frame)
 
-        self._capture_after(session, frame_id, t_ms, crop)
-
+        if session["status"] != "active":
+            raise store.ProjectError("会话已失效")
         session["frames"] += 1
         return {
-            "sessionId": session_id,
-            "frameId": frame_id,
-            "tMs": t_ms,
-            "versionId": session["versionId"],
-            **result,
-            **stable,
-            "events": events,
+            "sessionId": session["sessionId"], "frameId": frame_id,
+            "tMs": t_ms, "versionId": session["versionId"],
+            **result, **stable, "events": rule_events,
         }
+
+    def record_feedback(self, session_id, duration_ms):
+        session = self._session(session_id)
+        if session["source"] == "camera" and session["mode"] == "control":
+            self._performance.record_feedback(session_id, duration_ms)
 
     def stop_session(self, session_id):
         """关闭会话；重复停止幂等。"""
@@ -177,46 +206,23 @@ class SessionService:
         self._close(session, "stopped")
         return {"sessionId": session_id, "status": session["status"]}
 
-    def _persist_event(self, session, event, frame_id, t_ms, crop):
-        frames = [
-            {"stage": "before", "frameId": old_id, "tMs": old_ms, "bgr": old_crop}
-            for old_id, old_ms, old_crop in list(session["recent"])[:-1]
-        ]
-        frames.append({"stage": "trigger", "frameId": frame_id, "tMs": t_ms, "bgr": crop})
+    def _persist_event(self, session, event, frame):
+        frames = [{**item, "stage": "before"} for item in list(session["recent"])[:-1]]
+        frames.append({**frame, "stage": "trigger"})
         if event["type"] == "sequence":
-            for step_index, step_frame, step_ms, step_crop in session["steps"].pop(event["ruleId"], []):
-                frames.append({
-                    "stage": f"step{step_index}", "frameId": step_frame,
-                    "tMs": step_ms, "bgr": step_crop,
-                })
-
+            frames.extend(session["steps"].pop(event["ruleId"], []))
         self._events.record(session["projectId"], event, root=self._root)
         self._events.save_frames(session["projectId"], event["eventId"], frames, root=self._root)
+        if self._after_frames > 0:
+            session["after"][event["eventId"]] = self._after_frames
 
-        after = session.get("after")
-        if after is None:
-            session["after"] = {
-                "eventIds": [event["eventId"]],
-                "triggerFrameId": frame_id,
-                "remaining": self._after_frames,
-            }
-        else:
-            after["eventIds"].append(event["eventId"])
-            after["remaining"] = max(after["remaining"], self._after_frames)
-
-    def _capture_after(self, session, frame_id, t_ms, crop):
-        after = session.get("after")
-        if not after or after["remaining"] <= 0 or frame_id <= after["triggerFrameId"]:
-            return
-        for event_id in after["eventIds"]:
-            self._events.save_frames(
-                session["projectId"], event_id,
-                [{"stage": "after", "frameId": frame_id, "tMs": t_ms, "bgr": crop}],
-                root=self._root,
-            )
-        after["remaining"] -= 1
-        if after["remaining"] <= 0:
-            session["after"] = None
+    def _capture_after(self, session, frame):
+        for event_id in list(session["after"]):
+            self._events.save_frames(session["projectId"], event_id,
+                                     [{**frame, "stage": "after"}], root=self._root)
+            session["after"][event_id] -= 1
+            if not session["after"][event_id]:
+                del session["after"][event_id]
 
     def get_session(self, session_id):
         session = self._session(session_id)
@@ -231,6 +237,8 @@ class SessionService:
         summary = self._performance.session_summary(session_id)
         if summary is None:
             raise store.ProjectError(f"会话不存在：{session_id}")
+        info = self.get_session(session_id)
+        summary.update({key: info[key] for key in ("sessionId", "source", "mode", "versionId")})
         return summary
 
     def invalidate_project(self, project_id, reason="会话已失效"):
@@ -250,6 +258,18 @@ class SessionService:
             session["status"] = "closed"
             session["closeReason"] = reason
             session["endedAt"] = _now()
+        # 不等待耗时推理。若当前帧仍持锁，交给 submit_frame 的 finally 释放资源。
+        if session["lock"].acquire(blocking=False):
+            try:
+                self._release(session)
+            finally:
+                session["lock"].release()
+
+    @staticmethod
+    def _release(session):
+        session["recent"].clear()
+        session["steps"].clear()
+        session["after"].clear()
         engine = session.get("engine")
         session["engine"] = None
         if engine is not None:

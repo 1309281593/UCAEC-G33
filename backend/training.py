@@ -17,7 +17,8 @@ BATCH_SIZE = 16
 MAX_EPOCHS = 30
 
 
-def train_head(project_id, *, root=None, model_dir=None, epochs=MAX_EPOCHS, seed=None, trainer=None, progress=None):
+def train_head(project_id, *, root=None, model_dir=None, epochs=MAX_EPOCHS, seed=None, trainer=None, progress=None,
+               allow_unvalidated=False):
     """训练分类头并返回 ``{versionId, classIds, metrics, weightsPath}``。
 
     ``trainer`` 需接受 ``(x, y, val_x, val_y, class_count, epochs, seed=..., progress=...)``，
@@ -25,7 +26,8 @@ def train_head(project_id, *, root=None, model_dir=None, epochs=MAX_EPOCHS, seed
     ``progress`` 会在每轮结束后以 ``(epoch, total, {"valLoss": ..., "valAccuracy": ...})`` 调用。
     """
     data = dataset.build_dataset(project_id, root=root, model_dir=model_dir)
-    _check_dataset(data)
+    _check_dataset(data, allow_unvalidated=allow_unvalidated)
+    validated = bool(len(data["val"]["y"]))
 
     model_dir = Path(model_dir) if model_dir else features.DEFAULT_MODEL_DIR
     digest = features.backbone_digest(model_dir / "saved_model.pb")
@@ -54,8 +56,8 @@ def train_head(project_id, *, root=None, model_dir=None, epochs=MAX_EPOCHS, seed
     outcome["model"].save(str(weights))
 
     metrics = {
-        "valLoss": float(outcome["valLoss"]),
-        "valAccuracy": float(outcome["valAccuracy"]),
+        "valLoss": float(outcome["valLoss"]) if validated else None,
+        "valAccuracy": float(outcome["valAccuracy"]) if validated else None,
         "bestEpoch": int(outcome["bestEpoch"]),
         "epochsRun": int(outcome["epochsRun"]),
         "trainSamples": int(len(data["train"]["y"])),
@@ -84,7 +86,7 @@ def train_head(project_id, *, root=None, model_dir=None, epochs=MAX_EPOCHS, seed
     }
 
 
-def _check_dataset(data):
+def _check_dataset(data, *, allow_unvalidated=False):
     issues = []
     if data["featureDim"] is None:
         issues.append("没有可用特征，请先导入样本并完成特征提取")
@@ -94,7 +96,7 @@ def _check_dataset(data):
         issues.append(f"{len(data['missingFeatures'])} 帧缺少特征缓存，请重新提取")
     if len(data["train"]["y"]) == 0:
         issues.append("训练集为空")
-    if len(data["val"]["y"]) == 0:
+    if not allow_unvalidated and len(data["val"]["y"]) == 0:
         issues.append("验证集为空，至少需要一个验证片段")
     missing_train = [
         class_id for class_id in data["classIds"]
@@ -155,7 +157,7 @@ def _keras_trainer(x, y, val_x, val_y, class_count, epochs, seed=None, progress=
     best = BestWeights()
     history = model.fit(
         x, y,
-        validation_data=(val_x, val_y),
+        validation_data=(val_x, val_y) if len(val_y) else None,
         epochs=epochs,
         batch_size=BATCH_SIZE,
         verbose=0,
@@ -165,12 +167,12 @@ def _keras_trainer(x, y, val_x, val_y, class_count, epochs, seed=None, progress=
     if best.weights is not None:
         model.set_weights(best.weights)
 
-    loss, accuracy = model.evaluate(val_x, val_y, verbose=0)
+    loss, accuracy = model.evaluate(val_x, val_y, verbose=0) if len(val_y) else (None, None)
     run_epochs = len(history.history.get("loss", []))
     return {
         "model": model,
-        "valLoss": float(loss),
-        "valAccuracy": float(accuracy),
+        "valLoss": _float_or_none(loss),
+        "valAccuracy": _float_or_none(accuracy),
         "bestEpoch": best.epoch or run_epochs,
         "epochsRun": run_epochs,
     }

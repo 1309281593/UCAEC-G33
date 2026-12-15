@@ -11,12 +11,13 @@
 import shutil
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Signal, Qt
 
 from backend import store
 from camera import crop_frame
@@ -32,10 +33,18 @@ from .throttle import InferenceGate, RateMeter
 
 
 class DesktopService(QObject):
+    _sessionLoaded = Signal(object)
+    _frameReady = Signal(object)
+    _versionReady = Signal(object)
+    _comparisonReady = Signal(object)
+    _taskEvent = Signal(object)
+    _inferenceFailed = Signal(str, str)
+    _replayEnded = Signal(str)
     projectsChanged = Signal()
     projectChanged = Signal(object)
     statusChanged = Signal(object)
     sourceChanged = Signal(object)
+    busyChanged = Signal()
     sourceFailed = Signal(str)
     sourceFinished = Signal()
     recordingStarted = Signal(str)
@@ -59,7 +68,20 @@ class DesktopService(QObject):
                  parent: Optional[QObject] = None):
         super().__init__(parent)
         self.bridge = BackendBridge(root, model_dir)
-        self.bridge.bind_training(self._on_training_event)
+        self._sessionLoaded.connect(self._session_loaded, Qt.QueuedConnection)
+        self._frameReady.connect(self._publish_frame, Qt.QueuedConnection)
+        self._versionReady.connect(self._version_ready, Qt.QueuedConnection)
+        self._taskEvent.connect(self._on_training_event, Qt.QueuedConnection)
+        self._replayEnded.connect(self._finish_replay, Qt.QueuedConnection)
+        self._inferenceFailed.connect(self._inference_failed, Qt.QueuedConnection)
+        self.bridge.bind_training(self._taskEvent.emit)
+        self._request = None
+        self._load_lock = threading.Lock()
+        self._last_session = {}
+        self._activating = False
+        self._comparing = False
+        self._comparisonReady.connect(self._comparison_ready, Qt.QueuedConnection)
+        self._closing = False
         self.project: Optional[dict] = None
         self.project_dir: Optional[Path] = None
         self.source = None
@@ -73,9 +95,6 @@ class DesktopService(QObject):
         self._session_roi = None
         self._infer_stop: Optional[threading.Event] = None
         self._infer_thread: Optional[threading.Thread] = None
-        self._gate = InferenceGate(100)
-        self._meter = RateMeter()
-        self._busy = False
         self._hint = SequenceHint(None)
         self._training_task: Optional[str] = None
 
@@ -93,6 +112,7 @@ class DesktopService(QObject):
 
     def open_project(self, project_id: str) -> None:
         self.stop_control()
+        self.stop_recording()
         try:
             project = self.bridge.load_project(project_id)
         except BackendError as exc:
@@ -104,9 +124,11 @@ class DesktopService(QObject):
         self._set_project(project)
         self.projectsChanged.emit()
 
-    def create_project(self, name: str, roi) -> Optional[dict]:
+    def create_project(self, name: str, roi, *, preset=False) -> Optional[dict]:
+        self.stop_control()
+        self.stop_recording()
         try:
-            project = self.bridge.create_project(name, roi)
+            project = self.bridge.create_project(name, roi, preset=preset)
         except BackendError as exc:
             self.error.emit(f"新建项目失败：{exc}")
             return None
@@ -115,7 +137,7 @@ class DesktopService(QObject):
             return None
         self._set_project(project)
         self.projectsChanged.emit()
-        self.notice.emit(f"已创建项目「{project['name']}」，自带空闲类别")
+        self.notice.emit("课堂预设已就绪，请示教四个类别" if preset else "已创建空白项目，自带空闲类别")
         return project
 
     def _set_project(self, project: Optional[dict]) -> None:
@@ -138,6 +160,7 @@ class DesktopService(QObject):
     def set_roi(self, roi) -> None:
         if self.project is None:
             return
+        self.stop_control()
         try:
             self.bridge.save_roi(self.project["projectId"], roi)
         except BackendError as exc:
@@ -145,12 +168,11 @@ class DesktopService(QObject):
             return
         self.refresh_project()
         self.notice.emit("取景框已更新")
-        if self._session_id:
-            self.notice.emit("取景框已更改：请停止控制后重新开始")
 
     def add_class(self, name: str) -> Optional[dict]:
         if self.project is None:
             return None
+        self.stop_control()
         try:
             item = self.bridge.add_class(self.project["projectId"], name)
         except BackendError as exc:
@@ -165,6 +187,7 @@ class DesktopService(QObject):
     def save_action(self, action: dict) -> Optional[dict]:
         if self.project is None:
             return None
+        self.stop_control()
         try:
             item = self.bridge.save_action(self.project["projectId"], action)
         except BackendError as exc:
@@ -179,6 +202,7 @@ class DesktopService(QObject):
     def save_rule(self, rule: dict) -> Optional[dict]:
         if self.project is None:
             return None
+        self.stop_control()
         try:
             item = self.bridge.save_rule(self.project["projectId"], rule)
         except BackendError as exc:
@@ -193,6 +217,7 @@ class DesktopService(QObject):
     def set_rule_enabled(self, rule_id: str, enabled: bool) -> None:
         if self.project is None:
             return
+        self.stop_control()
         try:
             self.bridge.set_rule_enabled(self.project["projectId"], rule_id, enabled)
         except BackendError as exc:
@@ -261,6 +286,9 @@ class DesktopService(QObject):
         except Exception as exc:  # noqa: BLE001
             self.sourceFailed.emit(f"打开帧源失败：{exc}")
             return
+        if self._closing:
+            source.close()
+            return
         self.source = source
         self.sourceChanged.emit(source.info())
 
@@ -288,7 +316,7 @@ class DesktopService(QObject):
         except TimeoutError:
             return None
         except SourceFinished:
-            if not self._source_done:
+            if not self._session_id and not self._source_done:
                 self._source_done = True
                 self.sourceFinished.emit()
             return None
@@ -326,6 +354,7 @@ class DesktopService(QObject):
             return
         if self._record_stop is not None:
             return
+        self.stop_control()
         clip_id = f"cap-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
         project_dir = self.project_dir
         target = project_dir / "clips" / f"{clip_id}.avi"
@@ -368,6 +397,7 @@ class DesktopService(QObject):
         if self.project is None or self.project_dir is None:
             self.error.emit("请先打开项目")
             return
+        self.stop_control()
         project = self.project
         project_id = project["projectId"]
         video = clip.path(self.project_dir)
@@ -417,9 +447,12 @@ class DesktopService(QObject):
         if summary["frames"] == 0:
             self.error.emit("项目还没有示教样本，请先录制并导入选段")
             return None
-        if not any(bucket["val"] for bucket in summary["perClass"].values()):
-            self.error.emit("缺少验证集样本：再把一组选段的集合改成 val 导入，训练才有验证损失")
+        if self._training_task or self.is_recording or self._activating or self._comparing:
+            self.error.emit("请等待录制、训练、复测或版本切换完成")
             return None
+        self.stop_control()
+        if not any(bucket["val"] for bucket in summary["perClass"].values()):
+            self.notice.emit("未提供独立验证片段，本次仅训练，不计算验证指标")
         try:
             task_id = self.bridge.start_training(self.project["projectId"])
         except BackendError as exc:
@@ -429,15 +462,19 @@ class DesktopService(QObject):
             self.error.emit(f"提交训练失败：{exc}")
             return None
         self._training_task = task_id
+        self.busyChanged.emit()
         self.notice.emit(f"已提交训练任务 {task_id}")
         return task_id
 
     def _on_training_event(self, event: dict) -> None:
-        """乙在后台训练线程里回调；通过 Qt 信号转回主线程。"""
+        if event.get("taskId") != self._training_task:
+            return
         self.trainingEvent.emit(event)
         if event.get("type") in ("finished", "failed"):
             self._training_task = None
+            self.busyChanged.emit()
             self.refresh_versions()
+            self.refresh_status()
 
     def refresh_versions(self) -> None:
         if self.project is None:
@@ -450,24 +487,38 @@ class DesktopService(QObject):
         self.versionsChanged.emit(versions)
 
     def activate_version(self, version_id: str) -> None:
-        if self.project is None:
+        if self.project is None or self._activating:
             return
+        if self._comparing or self.training:
+            self.error.emit("请等待复测或训练完成")
+            return
+        self.stop_control()
+        self._activating = True
+        self.busyChanged.emit()
         project_id = self.project["projectId"]
 
         def job():
             try:
                 self.bridge.activate_version(project_id, version_id)
-            except BackendError as exc:
-                self.error.emit(f"启用版本失败：{exc}")
-                return
-            except Exception as exc:  # noqa: BLE001
-                self.error.emit(f"启用版本失败：{exc}")
-                return
-            self.notice.emit(f"已启用模型版本 {version_id}")
-            self._set_project(self.bridge.load_project(project_id))
-            self.refresh_versions()
+            except Exception as exc:
+                self._versionReady.emit((project_id, version_id, str(exc)))
+            else:
+                self._versionReady.emit((project_id, version_id, None))
 
         self._executor.submit(job)
+
+    def _version_ready(self, payload):
+        project_id, version_id, error = payload
+        self._activating = False
+        self.busyChanged.emit()
+        if (self.project or {}).get("projectId") != project_id:
+            return
+        if error:
+            self.error.emit(f"启用版本失败：{error}")
+        else:
+            self.notice.emit(f"已启用模型版本 {version_id}")
+        self.refresh_project()
+        self.refresh_versions()
 
     # ---------------------------------------------------------------- 实时会话
     @property
@@ -478,64 +529,123 @@ class DesktopService(QObject):
     def session_mode(self) -> str:
         return self._session_mode
 
+    @property
+    def loading(self):
+        return self._request is not None
+
+    @property
+    def training(self):
+        return self._training_task is not None
+
+    @property
+    def pending_operation(self):
+        if self._activating:
+            return "正在启用模型"
+        if self._comparing:
+            return "正在对比录像"
+        if self.training:
+            return "正在训练模型"
+        return ""
+
+    def start_preview(self, version_id=None) -> bool:
+        return self._start_session(preview=True, version_id=version_id)
+
     def start_control(self) -> bool:
-        if self.project is None:
-            self.error.emit("请先打开项目")
+        return self._start_session(preview=False)
+
+    def _start_session(self, *, preview, version_id=None):
+        if self.project is None or self.source is None:
+            self.error.emit("请先打开项目并连接摄像头或录像")
             return False
-        if self.source is None:
-            self.error.emit("请先连接摄像头或选择录像")
+        if self.is_recording or self.training or self._activating or self._comparing:
+            self.error.emit("请等待录制、训练、复测或版本切换完成后再开始识别")
             return False
-        if self._session_id:
-            return True
+        if self.loading or self._session_id:
+            self.error.emit("请先停止当前识别")
+            return False
         project_id = self.project["projectId"]
-        live = bool(getattr(self.source, "live", False))
-        source_kind = "camera" if live else "replay"
-        mode = "control" if live else "preview"
+        source = self.source
+        live = bool(source.live)
+        kind = "camera" if live else "replay"
+        mode = "control" if live and not preview else "preview"
+        token = self._request = object()
         self.notice.emit("正在加载模型…")
 
         def job():
+            session_id = replay = None
             try:
-                session_id = self.bridge.start_session(project_id, source_kind, mode)
-            except BackendError as exc:
-                self.sessionFailed.emit(f"建立会话失败：{exc}")
-                return
-            except Exception as exc:  # noqa: BLE001
-                self.sessionFailed.emit(f"建立会话失败：{exc}")
-                return
-            self._session_id = session_id
-            self._session_mode = mode
-            self._session_roi = self.project.get("roi") if self.project else (0.0, 0.0, 1.0, 1.0)
-            self._gate.reset()
-            self._meter.reset()
-            self._start_inference()
-            self.sessionChanged.emit(session_id)
-            self.refresh_status()
-            self.notice.emit("已开启程序触发" if mode == "control" else "录像回放：仅产生预览事件")
+                with self._load_lock:
+                    if token is not self._request:
+                        return
+                    session_id = self.bridge.start_session(project_id, kind, mode, version_id=version_id)
+                    # 模型就绪后重新从片头播放，避免漏掉加载期间的动作。
+                    if isinstance(source, VideoSource) and token is self._request:
+                        replay = VideoSource(source.path, speed=source.speed, flip=source.flip).start()
+                if token is not self._request:
+                    self.bridge.stop_session(session_id)
+                    if replay:
+                        replay.close()
+                    return
+                self._sessionLoaded.emit((token, source, session_id, mode, replay, None))
+            except Exception as exc:
+                if session_id:
+                    self.bridge.stop_session(session_id)
+                if replay:
+                    replay.close()
+                self._sessionLoaded.emit((token, source, None, mode, None, str(exc)))
 
         self._executor.submit(job)
         return True
 
+    def _session_loaded(self, payload):
+        token, source, session_id, mode, replay, error = payload
+        if token is not self._request or self.source is not source or self._closing:
+            if session_id:
+                self.bridge.stop_session(session_id)
+            if replay:
+                replay.close()
+            return
+        self._request = None
+        if error:
+            self.sessionFailed.emit(f"建立会话失败：{error}")
+            return
+        if replay:
+            self.source = replay
+            self._source_done = False
+            source.close()
+            self.sourceChanged.emit(replay.info())
+        self._session_id = session_id
+        self._session_mode = mode
+        self._session_roi = self.project["roi"]
+        self._last_session[self.project["projectId"]] = session_id
+        self._hint.reset(self.project)
+        self._start_inference()
+        self.sessionChanged.emit(session_id)
+        self.refresh_status()
+        self.notice.emit("已开启动作控制" if mode == "control" else "识别预览中，不启动外部程序")
+
     def stop_control(self) -> None:
-        self._stop_inference()
+        pending = self.loading
+        self._request = None
         session, self._session_id = self._session_id, None
         self._session_mode = ""
         self._session_roi = None
+        if self._infer_stop:
+            self._infer_stop.set()
         if session:
-            try:
-                self.bridge.stop_session(session)
-            except Exception:  # noqa: BLE001
-                pass
-        if session:
+            self.bridge.stop_session(session)
+        thread, self._infer_thread = self._infer_thread, None
+        self._infer_stop = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=0.3)
+        if session or pending:
             self.sessionChanged.emit("")
-        self.refresh_status()
+            self.refresh_status()
 
-    def _start_inference(self) -> None:
-        source, session = self.source, self._session_id
-        if source is None or session is None:
-            return
-        roi = self._session_roi or (0.0, 0.0, 1.0, 1.0)
-        stop = threading.Event()
-        self._infer_stop = stop
+    def _start_inference(self):
+        source, session, roi = self.source, self._session_id, self._session_roi
+        stop = self._infer_stop = threading.Event()
+        gate, meter = InferenceGate(100), RateMeter()
 
         def loop():
             after = 0
@@ -544,48 +654,55 @@ class DesktopService(QObject):
                     frame = source.wait_for_frame(after, timeout=0.2)
                 except TimeoutError:
                     continue
-                except (SourceFinished, RuntimeError):
+                except SourceFinished:
+                    self._replayEnded.emit(session)
+                    return
+                except RuntimeError as exc:
+                    self._inferenceFailed.emit(session, str(exc))
                     return
                 after = frame.frame_id
-                if not self._gate.due(frame.t_ms, busy=self._busy):
+                if stop.is_set() or not gate.allow(frame.t_ms):
                     continue
-                self._gate.mark(frame.t_ms)
                 try:
                     crop = crop_frame(frame.bgr, roi)
-                except ValueError:
-                    continue
-                if session != self._session_id:  # 会话已切换，丢弃这一帧
-                    return
-                self._busy = True
-                try:
                     result = self.bridge.submit_frame(session, frame.frame_id, frame.t_ms, crop)
-                except BackendError as exc:
-                    self.sessionFailed.emit(f"识别中断：{exc}")
+                except Exception as exc:
+                    if not stop.is_set():
+                        self._inferenceFailed.emit(session, str(exc))
                     return
-                except Exception as exc:  # noqa: BLE001
-                    self.sessionFailed.emit(f"识别出错：{exc}")
-                    return
-                finally:
-                    self._busy = False
-                if session != self._session_id or stop.is_set():
-                    return
-                self._meter.tick(frame.t_ms)
-                self.predictionReady.emit(result)
-                for event in result.get("events") or []:
-                    self.eventRaised.emit(event_row(self.project, event))
-                self.inferenceRate.emit(self._meter.rate_hz())
+                meter.tick(frame.t_ms)
+                self._frameReady.emit((result, meter.rate_hz()))
 
         self._infer_thread = threading.Thread(target=loop, name="inference", daemon=True)
         self._infer_thread.start()
 
-    def _stop_inference(self) -> None:
-        if self._infer_stop is not None:
-            self._infer_stop.set()
-        thread, self._infer_thread = self._infer_thread, None
-        self._infer_stop = None
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=2.0)
-        self._busy = False
+    def _finish_replay(self, session):
+        # 与 _frameReady 在同一线程按顺序投递，避免界面先读到片尾而丢掉末帧事件。
+        if session == self._session_id:
+            self._source_done = True
+            self.stop_control()
+            self.sourceFinished.emit()
+
+    def _inference_failed(self, session, reason):
+        if session == self._session_id:
+            self.stop_control()
+            self.sessionFailed.emit(f"识别中断：{reason}")
+
+    def _publish_frame(self, payload):
+        result, rate = payload
+        if self._session_id != result["sessionId"]:
+            return
+        self.predictionReady.emit(result)
+        for event in result.get("events", []):
+            row = event_row(self.project, event)
+            row["projectId"] = self.project["projectId"]
+            self.eventRaised.emit(row)
+            if (self._session_mode == "control" and row["result"] in ("STARTED", "ALREADY_RUNNING", "OVERLAY")
+                    and event.get("candidateStartMs") is not None):
+                # 与 CameraStream 同一单调时钟，包含稳定确认、推理、启动和 UI 消息分发。
+                duration = time.monotonic_ns() / 1_000_000 - event["candidateStartMs"]
+                self.bridge.sessions.record_feedback(result["sessionId"], duration)
+        self.inferenceRate.emit(rate)
 
     def sequence_hint(self, t_ms: float, result: dict) -> str:
         """由稳定类别推出「下一步」，仅用于界面提示。"""
@@ -625,11 +742,8 @@ class DesktopService(QObject):
         def job():
             try:
                 summary = self.bridge.correct_frames(project_id, event_id, labels_by_frame)
-            except BackendError as exc:
-                self.error.emit(f"提交修正失败：{exc}")
-                return
             except Exception as exc:  # noqa: BLE001
-                self.error.emit(f"提交修正失败：{exc}")
+                self.importFailed.emit(f"提交修正失败：{exc}")
                 return
             text = (f"纠正已保存：新增 {summary['added']}，更新 {summary['updated']}，"
                     f"舍弃 {summary['discarded']}")
@@ -640,15 +754,46 @@ class DesktopService(QObject):
         self._executor.submit(job)
 
     # ---------------------------------------------------------------- 验收
+    def compare_versions(self, candidate, manifest):
+        if not self.project or self._comparing or self.training or self.is_recording or self._activating:
+            self.error.emit("请打开项目并等待录制、训练或其他复测任务完成")
+            return
+        self.stop_control()
+        pid = self.project["projectId"]
+        self._comparing = True
+        self.busyChanged.emit()
+        self.notice.emit("正在用同一组录像对比已启用版本和候选版本…")
+
+        def job():
+            try:
+                result = self.bridge.compare_versions(pid, candidate, manifest)
+            except Exception as exc:
+                self._comparisonReady.emit((pid, None, str(exc)))
+            else:
+                self._comparisonReady.emit((pid, result, None))
+
+        self._executor.submit(job)
+
+    def _comparison_ready(self, payload):
+        self._comparing = False
+        self.busyChanged.emit()
+        pid, result, error = payload
+        if (self.project or {}).get("projectId") == pid:
+            if error:
+                self.error.emit(f"对比失败：{error}")
+            else:
+                self.reportExported.emit(result)
+
     def export_report(self, results_dir: Optional[Path] = None) -> None:
         if self.project is None:
             self.error.emit("请先打开项目")
             return
         project_id = self.project["projectId"]
         performance = None
-        if self._session_id:
+        session = self._last_session.get(project_id)
+        if session:
             try:
-                performance = self.bridge.performance(self._session_id)
+                performance = self.bridge.performance(session)
             except Exception:  # noqa: BLE001
                 performance = None
 
@@ -671,6 +816,7 @@ class DesktopService(QObject):
 
     # ---------------------------------------------------------------- 收尾
     def shutdown(self) -> None:
+        self._closing = True
         self.stop_control()
         self.stop_recording()
         source, self.source = self.source, None

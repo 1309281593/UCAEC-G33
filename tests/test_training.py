@@ -154,6 +154,14 @@ class TrainingTests(unittest.TestCase):
         self.assertIn("验证集为空", str(ctx.exception))
         self.assertEqual(self.project()["counters"]["version"], 1)
 
+    def test_quick_training_does_not_claim_validation_metrics(self):
+        self.import_frames("clip-a", "train", ["cls_0001", "cls_0002"])
+        self.extract("clip-a")
+        metrics = self.train(FakeTrainer(), allow_unvalidated=True)["metrics"]
+        self.assertEqual(metrics["valSamples"], 0)
+        self.assertIsNone(metrics["valAccuracy"])
+        self.assertIsNone(metrics["valLoss"])
+
     def test_requires_features(self):
         self.import_frames("clip-a", "train", ["cls_0001", "cls_0002"])
         self.import_frames("clip-b", "val", ["cls_0001", "cls_0002"])

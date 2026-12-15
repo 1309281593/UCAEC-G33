@@ -1,7 +1,7 @@
 """丙侧端到端检查：界面集成层 + 真实 MobileNetV3 骨干与 Keras 分类头。
 
 走完整链路：新建项目 → 添加类别/动作/规则 → 导入示教样本 → 后台训练 → 启用版本 →
-录像帧源 + 预览会话 → 命中动作 → 事件回标 → 验收记录导出。全程只通过
+录像帧源 + 预览会话 → 命中动作 → 事件回标 → 验收记录导出 → 再训练、复测与回退。全程只通过
 ``frontend.service.DesktopService``（界面用的同一个集成层），不直接调后端内部函数。
 
 运行（仓库根目录）::
@@ -15,12 +15,14 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -138,12 +140,13 @@ def main(argv=None) -> int:
     service = DesktopService(root, args.model_dir)
     service.eventRaised.connect(events.append)
     service.error.connect(errors.append)
+    service.sessionFailed.connect(errors.append)
     service.notice.connect(notices.append)
     service.versionsChanged.connect(versions.append)
     service.reportExported.connect(exported.append)
 
     try:
-        print("[1/7] 新建项目与绑定")
+        print("[1/8] 新建项目与绑定")
         project = service.create_project("端到端检查", [0.0, 0.0, 1.0, 1.0])
         if not check("项目创建", project is not None):
             return 1
@@ -162,7 +165,7 @@ def main(argv=None) -> int:
         check("规则已保存", len(project.get("rules", [])) == 1,
               str(project.get("rules")))
 
-        print("[2/7] 导入示教样本（模拟「选段并绑定标签」的产物）")
+        print("[2/8] 导入示教样本（模拟「选段并绑定标签」的产物）")
         train_images, train_rows = build_clip(workdir, "clip-train", "train",
                                               ["idle"] * 20 + ["ok"] * 20, idle_id,
                                               ok["classId"])
@@ -175,14 +178,17 @@ def main(argv=None) -> int:
         summary = service.sample_summary()
         check("样本汇总", summary["clips"] == 2 and summary["frames"] == 52, str(summary))
 
-        print("[3/7] 后台训练（真实骨干 + Keras 分类头）")
+        print("[3/8] 后台训练（真实骨干 + Keras 分类头）")
         started = time.perf_counter()
         task_id = service.start_training()
         if not check("提交训练任务", bool(task_id), str(task_id)):
             return 1
         task = service.bridge.wait_training(task_id, timeout=900)
         training_seconds = time.perf_counter() - started
-        check("训练完成", task["status"] == "finished", task.get("reason") or "")
+        # wait_training 只等待后台线程，需要再分发 Qt 完成信号才能启用版本。
+        if not check("训练完成", task["status"] == "finished" and
+                     pump.until(lambda: not service.training, 5), task.get("reason") or ""):
+            return 1
         result = task.get("result") or {}
         metrics = result.get("metrics") or {}
         print(f"      版本 {result.get('versionId')}，验证准确率 {metrics.get('valAccuracy')}，"
@@ -190,18 +196,19 @@ def main(argv=None) -> int:
         check("验证准确率达标", (metrics.get("valAccuracy") or 0) >= 0.9,
               str(metrics.get("valAccuracy")))
 
-        print("[4/7] 启用版本（经集成层，含加载自检）")
+        print("[4/8] 启用版本（经集成层，含加载自检）")
         version_id = result.get("versionId")
         service.activate_version(version_id)
         ready = pump.until(
-            lambda: (service.project or {}).get("activeVersion") == version_id, 300)
-        check("版本已启用", ready, str((service.project or {}).get("activeVersion")))
+            lambda: (service.project or {}).get("activeVersion") == version_id or errors, 300)
+        if not check("版本已启用", ready and not errors, str(errors or service.project.get("activeVersion"))):
+            return 1
         status = service.bridge.get_status(pid)
         model_state = status["model"]
         check("模型就绪", model_state["ready"],
               f"{model_state.get('activeVersion')} / {model_state.get('reason') or '已加载'}")
 
-        print("[5/7] 录像帧源 + 预览会话")
+        print("[5/8] 录像帧源 + 预览会话")
         video = write_video(temp / "replay.avi",
                             ["idle"] * 15 + ["ok"] * 25 + ["idle"] * 15)
         service.connect_source("video", path=video, speed=1.0)
@@ -216,8 +223,7 @@ def main(argv=None) -> int:
             check("会话错误信息", False, errors[-1] if errors else "无错误信息")
             return 1
         print("      回放 5.5 秒，等待稳定命中…")
-        pump.for_seconds(7.5)
-        service.stop_control()
+        check("片尾自动停止识别", pump.until(lambda: service.session_id is None, 20))
         check("录像会话只产生预览事件",
               bool(events) and all(e.get("result") == "PREVIEW" for e in events),
               str([e.get("result") for e in events]))
@@ -225,7 +231,7 @@ def main(argv=None) -> int:
               str([e.get("className") for e in events]))
         check("保持期间不重复触发", len(events) == 1, f"{len(events)} 条")
 
-        print("[6/7] 事件回标")
+        print("[6/8] 事件回标")
         if events:
             event_id = events[0]["eventId"]
             detail = service.get_event(event_id)
@@ -234,6 +240,8 @@ def main(argv=None) -> int:
             trigger = [frame for frame in (detail or {}).get("keyframes", [])
                        if frame.get("stage") == "trigger"]
             if trigger:
+                check("关键帧带预测和时间", trigger[0].get("top1ClassId") == ok["classId"]
+                      and trigger[0].get("score", 0) >= .8 and trigger[0].get("tMs", 0) > 0)
                 service.correct_frames(event_id, {int(trigger[0]["frameId"]): ok["classId"]})
                 pump.until(lambda: any("纠正" in text for text in notices), 20)
                 check("纠正样本入库", any("纠正" in text for text in notices),
@@ -241,13 +249,15 @@ def main(argv=None) -> int:
         else:
             check("事件回标", False, "没有事件可用于纠正")
 
-        print("[7/7] 验收记录导出")
+        print("[7/8] 验收记录导出")
         results = temp / "results"
         service.export_report(results)
         pump.until(lambda: bool(exported), 60)
         if exported:
             report_path = Path(exported[0].get("reportPath", ""))
             check("报告已生成", report_path.is_file(), str(report_path))
+            check("片尾导出保留性能", exported[0]["performance"].get("count", 0) > 0)
+            check("回放不冒充实控反馈", "动作反馈 P95 | 未测量" in report_path.read_text("utf-8"))
             check("事件 CSV 已归档",
                   Path(exported[0].get("eventsPath") or "").is_file(),
                   str(exported[0].get("eventsPath")))
@@ -255,6 +265,38 @@ def main(argv=None) -> int:
             check("报告已生成", False, "未收到导出结果")
 
         print(f"      会话性能：{service.bridge.performance()}")
+        print("[8/8] 回标再训练、对比独立录像、启用与回退")
+        task_id = service.start_training()
+        if not check("提交再训练任务", bool(task_id)):
+            return 1
+        task = service.bridge.wait_training(task_id, timeout=900)
+        if not check("候选已生成", task["status"] == "finished" and
+                     pump.until(lambda: not service.training, 5), task.get("reason") or ""):
+            return 1
+        candidate = task["result"]["versionId"]
+        check("回标样本参与训练", task["result"]["metrics"]["trainSamples"] == 41)
+        positive = write_video(temp / "normal.avi", ["idle"] * 7 + ["ok"] * 12 + ["idle"] * 6)
+        negative = write_video(temp / "idle.avi", ["idle"] * 11)
+        suite = temp / "suite.json"
+        suite.write_text(json.dumps([
+            {"video": positive.name, "expected": [
+                {"actionId": action["actionId"], "startMs": 700, "endMs": 1900}]},
+            {"video": negative.name, "expected": []},
+        ]), encoding="utf-8")
+        exported.clear()
+        with patch("frontend.paths.results_dir", return_value=results):
+            service.compare_versions(candidate, suite)
+            pump.until(lambda: bool(exported or errors), 120)
+        if not check("对比报告已生成", bool(exported), str(errors)):
+            return 1
+        for vid in (version_id, candidate):
+            totals = exported[0]["versions"][vid]["totals"]
+            check(f"{vid} 正例与空闲复测", totals == {
+                "hits": 1, "expected": 1, "falseTriggers": 0, "misses": 0}, str(totals))
+        check("复测未替换有效模型", service.bridge.load_project(pid)["activeVersion"] == version_id)
+        for vid in (candidate, version_id):
+            service.activate_version(vid)
+            check(f"切换版本 {vid}", pump.until(lambda: service.project["activeVersion"] == vid, 60))
         check("集成层无错误上报", not errors, "；".join(errors[:2]))
     finally:
         service.shutdown()

@@ -64,6 +64,30 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(stored[0]["name"], "示例1-改")
         self.assertEqual(stored[0]["exePath"], r"C:\Demo\other.exe")
 
+    def test_overlay_only_and_rebind_to_program(self):
+        action = config.save_action(self.pid, {
+            "name": "开灯", "overlay": "lamp", "overlayPosition": [.2, .7],
+        }, root=self.root)
+        self.assertEqual(self.reload()["actions"], [action])
+        self.assertEqual(config.get_status(self.pid, root=self.root)["missingActionIds"], [])
+        updated = config.save_action(self.pid, {
+            "actionId": action["actionId"], "name": "按钮", "exePath": "missing.exe", "overlay": "none",
+        }, root=self.root)
+        self.assertEqual(self.reload()["actions"], [updated])
+        self.assertNotIn("overlayPosition", updated)
+        self.assertEqual(config.get_status(self.pid, root=self.root)["missingActionIds"], [action["actionId"]])
+
+    def test_invalid_overlay_or_missing_output_rejected(self):
+        for fields in ({"overlay": "none"}, {"overlay": []}, {"overlay": "unknown", "exePath": "x.exe"},
+                       {"overlay": "car", "overlayPosition": [True, .1]},
+                       {"overlay": "fan", "overlayPosition": [1, float("nan")]},
+                       {"overlay": "lamp", "overlayPosition": [1.1, .2]},
+                       {"overlay": "arrow", "overlayPosition": [0]},
+                       {"overlayPosition": [0, 0], "exePath": "x.exe"}):
+            with self.subTest(fields=fields), self.assertRaises(store.ProjectValidationError):
+                config.save_action(self.pid, {"name": "测试", **fields}, root=self.root)
+        self.assertEqual(self.reload()["actions"], [])
+
     def test_save_action_unknown_id(self):
         with self.assertRaises(store.ProjectValidationError):
             config.save_action(

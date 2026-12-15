@@ -17,6 +17,7 @@ from datetime import datetime
 from pathlib import Path
 
 from backend.jsonio import write_json
+from backend.overlays import ACTION_FIELDS, binding_errors
 
 SCHEMA_VERSION = 1
 DEFAULT_ROOT = Path(__file__).resolve().parents[1] / "projects"
@@ -32,7 +33,6 @@ _TOP_KEYS = {
     "actions", "rules", "counters", "activeVersion", "createdAt", "updatedAt",
 }
 _CATEGORY_KEYS = {"classId", "name", "isIdle"}
-_ACTION_KEYS = {"actionId", "name", "exePath"}
 _RULE_KEYS = {
     "pose": {"ruleId", "type", "actionId", "classId", "enabled"},
     "state_change": {
@@ -93,7 +93,7 @@ def project_dir(project_id, root=None):
     return resolve_root(root) / project_id
 
 
-def create_project(settings=None, *, root=None):
+def create_project(settings=None, *, root=None, demo_dir=None):
     """创建空白项目并初始化目录，返回项目字典。
 
     空白项目自带一个空闲类别（``cls_0001``），保证分类头至少有一个可训练类别。
@@ -135,6 +135,13 @@ def create_project(settings=None, *, root=None):
         "createdAt": now,
         "updatedAt": now,
     }
+    if demo_dir is not None:
+        template = json.loads(Path(__file__).with_name("sample_project.json").read_text(encoding="utf-8"))
+        for key in ("categories", "rules", "actions", "counters"):
+            project[key] = template[key]
+        for action in project["actions"]:
+            if action.get("exePath"):
+                action["exePath"] = str(Path(demo_dir).resolve() / action["exePath"])
     _raise_for_issues(validate_project(project))
 
     target = directory / project_id
@@ -302,7 +309,7 @@ def _check_actions(actions):
         if not isinstance(item, dict):
             issues.append(f"{tag} 必须是对象")
             continue
-        extra = set(item) - _ACTION_KEYS
+        extra = set(item) - ACTION_FIELDS
         if extra:
             issues.append(f"{tag} 未知字段：{sorted(extra)}")
         action_id = item.get("actionId")
@@ -315,9 +322,7 @@ def _check_actions(actions):
         name = item.get("name")
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 20:
             issues.append(f"{tag}.name 必须是 1~20 个字符")
-        path = item.get("exePath")
-        if not isinstance(path, str) or not path.strip():
-            issues.append(f"{tag}.exePath 不能为空")
+        issues.extend(f"{tag}.{issue}" for issue in binding_errors(item))
     return ids, issues
 
 

@@ -1,0 +1,8 @@
+[
+  {
+    "video": "test-videos/thumb-up-live.avi",
+    "expected": [
+      { "actionId": "act_0001", "startMs": 3800, "endMs": 9000 }
+    ]
+  }
+]

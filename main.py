@@ -40,8 +40,8 @@ def parse_args(argv=None) -> argparse.Namespace:
 def _version(module_name: str) -> str:
     try:
         module = __import__(module_name)
-    except Exception as exc:  # 缺少依赖时给出可执行的安装提示
-        return f"缺失（{type(exc).__name__}）"
+    except Exception as exc:
+        return f"缺失（{type(exc).__name__}，{exc}）"
     return getattr(module, "__version__", "已安装")
 
 
@@ -50,9 +50,9 @@ def diagnostics(args: argparse.Namespace) -> int:
 
     print("Teachable Reality 客户端自检")
     print(f"  解释器      : {sys.version.split()[0]} ({sys.executable})")
-    print(f"  PySide6     : {_version('PySide6')}")
-    print(f"  OpenCV      : {_version('cv2')}")
-    print(f"  NumPy       : {_version('numpy')}")
+    dependencies = {name: _version(name) for name in ("PySide6", "cv2", "numpy", "tensorflow", "keras")}
+    for name, version in dependencies.items():
+        print(f"  {name:<12}: {version}")
     print(f"  资源根      : {resource_root()}")
     print(f"  运行根      : {app_dir()}")
 
@@ -62,10 +62,22 @@ def diagnostics(args: argparse.Namespace) -> int:
     print(f"  本地模型    : {model_dir} {state}")
     programs = sorted(path.name for path in demo_programs_dir().glob("*.exe")) \
         if demo_programs_dir().is_dir() else []
-    print(f"  示例程序    : {', '.join(programs) if programs else '（空，丁待放入示例 1/3/4）'}")
+    print(f"  示例程序    : {', '.join(programs) if programs else '（请运行 scripts/build-demos.ps1）'}")
     print(f"  项目根目录  : {Path(args.projects) if args.projects else data_root()}")
-    print(f"  TensorFlow  : {_version('tensorflow')}")
-    print(f"  Keras       : {_version('keras')}")
+    if any(version.startswith("缺失") for version in dependencies.values()):
+        return 2
+    try:
+        import numpy as np
+        from backend.features import Backbone, IMAGE_SIZE
+
+        batch = np.zeros((1, IMAGE_SIZE, IMAGE_SIZE, 3), dtype=np.float32)
+        features = Backbone(model_dir)(batch)
+        if features.ndim != 2 or features.shape[0] != 1 or not np.isfinite(features).all():
+            raise ValueError("特征输出异常")
+        print(f"  骨干前向    : 通过，输出 {features.shape}")
+    except Exception as exc:
+        print(f"  骨干前向    : 失败（{exc}）")
+        return 2
 
     try:
         from frontend.service import DesktopService
@@ -92,6 +104,14 @@ def diagnostics(args: argparse.Namespace) -> int:
 def main(argv=None) -> int:
     args = parse_args(argv)
     if args.check:
+        if getattr(sys, "frozen", False):
+            # PyInstaller --windowed 没有终端，保留自检结果供现场排查。
+            from contextlib import redirect_stdout, redirect_stderr
+            from frontend.paths import app_dir
+
+            with (app_dir() / "diagnostics.txt").open("w", encoding="utf-8") as log:
+                with redirect_stdout(log), redirect_stderr(log):
+                    return diagnostics(args)
         return diagnostics(args)
 
     try:

@@ -50,9 +50,9 @@ class BackendBridge:
     def load_project(self, project_id: str) -> dict:
         return store.load_project(project_id, root=self.root)
 
-    def create_project(self, name: str, roi: Sequence[float]) -> dict:
+    def create_project(self, name: str, roi: Sequence[float], *, preset=False) -> dict:
         return store.create_project({"name": name.strip(), "roi": [float(v) for v in roi]},
-                                    root=self.root)
+                                    root=self.root, demo_dir=paths.demo_programs_dir() if preset else None)
 
     def save_roi(self, project_id: str, roi: Sequence[float]) -> dict:
         project = self.load_project(project_id)
@@ -95,7 +95,7 @@ class BackendBridge:
         """创建后台训练服务；``listener`` 在工作线程被调用。"""
         if self._training is None:
             self._training = TrainingService(listener=listener, root=self.root,
-                                             model_dir=self.model_dir)
+                                             model_dir=self.model_dir, allow_unvalidated=True)
 
     def start_training(self, project_id: str) -> str:
         """提交训练，立即返回任务 ID（``trn_0001``）。"""
@@ -121,8 +121,8 @@ class BackendBridge:
                                          model_dir=self.model_dir)
 
     # ---------------------------------------------------------------- 会话
-    def start_session(self, project_id: str, source: str, mode: str) -> str:
-        return self.sessions.start_session(project_id, source, mode)
+    def start_session(self, project_id: str, source: str, mode: str, *, version_id=None) -> str:
+        return self.sessions.start_session(project_id, source, mode, version_id=version_id)
 
     def submit_frame(self, session_id: str, frame_id: int, t_ms: float, crop):
         return self.sessions.submit_frame(session_id, frame_id, t_ms, crop)
@@ -146,6 +146,11 @@ class BackendBridge:
                                           root=self.root)
 
     # ---------------------------------------------------------------- 验收导出
+    def compare_versions(self, project_id, candidate, manifest):
+        from backend.evaluation import compare
+        return compare(project_id, candidate, manifest, root=self.root, model_dir=self.model_dir,
+                       results_dir=paths.results_dir())
+
     def export_report(self, project_id: str, *, results_dir: Optional[Path] = None,
                       performance: Optional[dict] = None) -> dict:
         return report.export_acceptance(project_id, root=self.root, results_dir=results_dir,

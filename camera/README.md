@@ -12,8 +12,8 @@
 本机可使用 Conda 环境 `ucaec-camera`。队友在各自的 Python 3.11 项目环境里，从仓库根目录执行以下命令，即可安装采集依赖并确认导入的是当前工作区的代码。
 
 ```powershell
-python -m pip install -r camera/requirements.txt
-python -c "import camera; print(camera.__file__)"
+.\scripts\project-python.ps1 -m pip install -r camera/requirements.txt
+.\scripts\project-python.ps1 -c "import camera; print(camera.__file__)"
 ```
 
 ## 录第一批四类样本
@@ -21,36 +21,36 @@ python -c "import camera; print(camera.__file__)"
 下面的 `collect` 是已有的固定类别采样工具。正式客户端的流程是先调用 `record_clip()` 录下待标注视频，用户回看并确认标签后再调用 `export_clip()` 导出对应选段。无摄像头联调时，先用 `*-label.avi` 模拟录制并打标签，再用独立拍摄的 `*-live.avi` 测试绑定后的实时识别。两条都按摄像头帧源读取。实拍文件、选段时间和预期事件见[测试视频说明](测试视频说明.md)。
 
 ```powershell
-python -m camera check
-python -m camera collect
+.\scripts\project-python.ps1 -m camera check
+.\scripts\project-python.ps1 -m camera collect
 ```
 
-1. 看取景窗口顶部的类别，依次是 `THUMB_UP`（竖拇指）、`CUP_OPEN`（完全开盖）、`CUP_CLOSED`（完全合盖）、`IDLE`（空闲）。手势和杯子分开入镜，杯盖开合共用机位。
-2. 默认取整幅原图。要选手部或杯口区域，按 **R**，在静止画面上拖框，按 **Enter** 确认。绿色边框表示实际裁剪范围。调整机位，让手势和杯口都能落入同一个框；把这组归一化坐标交给丙用于首次联调。
+1. 看取景窗口顶部的类别，依次是 `THUMB_UP`（竖拇指）、`BOOK_CLOSED`（书合上）、`BOOK_OPEN`（书摊开）、`IDLE`（空闲）。手势和书本分开入镜，书本开合共用机位。
+2. 默认取整幅原图。要选手部或书本区域，按 **R**，在静止画面上拖框，按 **Enter** 确认。绿色边框表示实际裁剪范围。调整机位，让手势和书本都能落入同一个框；把这组归一化坐标交给丙用于首次联调。
 3. 摆好姿势后，在窗口内按**空格**开始录制，保持 5 秒。随后会显示这一段首、中、末三张裁剪图。按 **Enter** 保存，按 **R** 重录，按 **Esc** 退出。已经确认保存的片段支持下次继续采集。
 4. 每类录两段。第二段可略换手的角度或距离。空闲样本可以分别拍空桌和自然放下的手。每段按 6 帧/秒导出约 30 张 JPEG。同一工作区内，乙可以直接读取每段的 `images/manifest.json` 及同目录图片。
 
 默认输出到 `fixtures/local/quick-train/<类别>-<序号>/`。每段保留原始 AVI、记录取景框和视频名的 `clip.json`、裁剪图及 `images/manifest.json`。`fixtures/local/` 受 Git 忽略。队友在不同克隆中联调时，可将选定的可共享图片组（JPEG 和清单）放到例如 `fixtures/shared/<clipId>/` 并提交，双方使用相同的仓库相对路径。另录验证片段可运行以下命令。
 
 ```powershell
-python -m camera collect --split val --output fixtures/local/quick-val
+.\scripts\project-python.ps1 -m camera collect --split val --output fixtures/local/quick-val
 ```
 
 ## 录测试视频或从已有录像选段
 
-要边看画面边手动录制，可在仓库根目录运行 `python test/camera_recorder.py`。窗口自动连接摄像头 0。点击「开始录制」，完成动作后点击「停止并保存」即可继续录下一段。默认保存到 `fixtures/test-videos/`，也可以在录制前更改目录。关闭窗口会先保存正在录制的片段，再释放摄像头。
+要边看画面边手动录制，可在仓库根目录运行 `.\scripts\project-python.ps1 test/camera_recorder.py`。窗口自动连接摄像头 0。点击「开始录制」，完成动作后点击「停止并保存」即可继续录下一段。默认保存到 `fixtures/test-videos/`，也可以在录制前更改目录。关闭窗口会先保存正在录制的片段，再释放摄像头。
 
 下例录制 15 秒完整动作。用于测试时，可以先让合盖水杯稳定入镜，再开盖、保持、合盖、保持。导出测试组时保留过渡和空闲帧，另记预期事件与空闲区间。
 
 ```powershell
-python -m camera record fixtures/local/cup-cycle.avi --seconds 15
-python -m camera export fixtures/local/cup-cycle.avi fixtures/local/cup-test --clip-id cup-cycle --split test
+.\scripts\project-python.ps1 -m camera record fixtures/local/cup-cycle.avi --seconds 15
+.\scripts\project-python.ps1 -m camera export fixtures/local/cup-cycle.avi fixtures/local/cup-test --clip-id cup-cycle --split test
 ```
 
 对已有视频，也可以只选择标签明确的时间段。下例取原片第 2 秒到第 5 秒之间的一段，裁剪到画面中央，并每秒抽 6 帧。
 
 ```powershell
-python -m camera export my-thumb.avi fixtures/local/thumb-segment --clip-id my-thumb --label THUMB_UP --split train --start-ms 2000 --end-ms 5000 --roi 0.2 0.2 0.8 0.8 --sample-hz 6
+.\scripts\project-python.ps1 -m camera export my-thumb.avi fixtures/local/thumb-segment --clip-id my-thumb --label THUMB_UP --split train --start-ms 2000 --end-ms 5000 --roi 0.2 0.2 0.8 0.8 --sample-hz 6
 ```
 
 选段包含起点、止于终点前，时间单位为毫秒。导出目标使用新目录。同一原片的不同选段使用相同的 `clipId` 和集合，训练、验证、测试分别拍摄。回放用的事件真值单独按原片媒体时间标注，记录 `clipId`、预期动作 ID、动作首次清晰可判的 `tMs` 和空闲起止时间。初始杯盖状态只建立基线。
@@ -87,4 +87,4 @@ finally:
 
 `fileName` 相对于清单所在目录。`frameId` 由原片 ID 和从零开始的源帧序号组成，重复选段保持相同 ID。`tMs` 使用解码帧在原片中的媒体时间。`split` 取 `train`、`val`、`test`。训练、验证要求明确类别，整段测试回放允许 `label: null`。后端按时间顺序回放，读入 JPEG 后统一转 RGB 并缩放到模型输入尺寸。
 
-运行 `python -m unittest discover -s tests -v` 可检查时间戳、取景框、图像方向、重复选段和取消后的文件状态。可变帧率用例使用本机 FFmpeg 生成测试素材。首次实机结果见[摄像头验证记录](../results/camera-check.md)。
+运行 `.\scripts\project-python.ps1 -m unittest discover -s tests -v` 可检查时间戳、取景框、图像方向、重复选段和取消后的文件状态。可变帧率用例使用本机 FFmpeg 生成测试素材。首次实机结果见[摄像头验证记录](../results/camera-check.md)。

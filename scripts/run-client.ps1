@@ -10,4 +10,5 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-python main.py @ClientArgs
+& "$PSScriptRoot\project-python.ps1" main.py @ClientArgs
+exit $LASTEXITCODE

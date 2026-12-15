@@ -11,42 +11,45 @@ PySide6 客户端把「拍示教 → 选段打标签 → 绑定动作与规则 �
 powershell -ExecutionPolicy Bypass -File scripts\install-client.ps1
 
 # 摄像头 0
-python main.py
+.\scripts\run-client.ps1
 # 没有摄像头：用测试录像代替，先标注、再回放
-python main.py --source video --video fixtures/test-videos/thumb-up-label.avi
+.\scripts\run-client.ps1 --source video --video fixtures/test-videos/thumb-up-label.avi
 # 只看依赖、模型与后端状态，不开窗口
-python main.py --check
+.\scripts\run-client.ps1 --check
 # 打开窗口但不自动连帧源；项目目录与模型目录也可临时指定
-python main.py --no-connect --projects D:\ucaec-projects --model-dir models\mobilenetv3-small
+.\scripts\run-client.ps1 --no-connect --projects D:\ucaec-projects --model-dir models\mobilenetv3-small
 ```
 
 开发态项目写在仓库根的 `projects/`（受 Git 忽略），发布后写到主程序旁的 `data/`；环境变量
 `UCAEC_DATA_ROOT` 可覆盖。模型目录默认 `models/mobilenetv3-small/`。
 
+默认勾选课堂预设，可直接示教空闲、竖拇指、书合上、书摊开。录像只会进入预览，模型加载完毕后从片头开始。摄像头和录像预览都会记录事件、显示 AR 反馈，不会启动程序。「预览所选版本」不改变当前启用版本。对比录像清单及指标含义见[项目操作说明](../README.md)。
+
 ## 界面结构
 
 | 区域 | 内容 |
 | --- | --- |
-| 顶部 | 项目下拉与新建、帧源（摄像头 / 录像文件）与连接、取景框说明与重置。预览上拖框改取景框，双击恢复整幅画面。 |
-| 预览 | 原图等比显示，绿色框为送入推理的区域；左上角徽标区分「仅预览 / 已开启触发」，左下角显示稳定类别或待确认状态。 |
-| 示教 | 录制示教（开始 / 停止并保存 + 计时）、示教原片列表、选段并绑定标签、导入已有录像、后端已导入样本（片段 / 集合 / 帧数 / 类别分布）。 |
-| 规则与动作 | 类别（含后端生成的空闲类）、响应动作（动作名 + 本机程序 + 就绪状态）、触发规则（单姿态 / 状态变化 / 有序步骤，可启用或停用）。 |
-| 训练 | 类别数、样本组数与帧数、当前启用版本；后台训练的阶段与轮次进度、候选版本列表与启用 / 回退。 |
-| 控制 | 开始 / 停止控制、稳定类别与当前帧置信度、有序步骤提示、推理频率与本会话 P50/P95。 |
-| 底部 | 动作事件表（时间、事件号、稳定类别、规则、动作、程序、结果）与「纠正这次触发」。 |
-| 文件菜单 | 新建项目、导出验收记录、打开数据目录。 |
+| 首页 | 首次使用可选课堂演示或自定义项目。打开项目后才尝试自动连接摄像头，`--no-connect` 可关闭自动连接。 |
+| 顶部 | 切换项目、新建项目（Ctrl+N）、文件和帮助。跨页录制或识别时显示停止按钮，Esc 停止当前操作。 |
+| 左侧预览 | 切换摄像头或录像，拖动选择识别区域，双击恢复全画面。画面标明录制、预览或实控状态。 |
+| 示教 | 按类别显示训练样本数。录制结束或导入原片时预选当前类别，保存后选中下一个待录类别。「继续标注」可重复选段。 |
+| 规则与动作 | 管理类别、AR 组件位置、程序绑定与单姿态、状态变化或有序步骤规则。完整路径和标识符见悬停提示。 |
+| 训练 | 缺样本时提示类别并引导返回。训练完成后选中新版本，可预览、启用、比较或回退。 |
+| 控制 | 预览会显示 AR 组件，摄像头实控才可启动程序。预览结束可直接启用刚才的版本。「查看性能」展开本次会话数据。 |
+| 动作记录 | 默认折叠，显示最近一条动作。展开选择记录后可纠正触发，自动定位关键帧。 |
 
-开始控制前要求「模型已启用」且「帧源已连接」，按钮下方直接给出缺哪一项。训练期间可以继续
-预览画面，但动作判定停止；切换帧源、项目或模型版本都会重建会话（README §5.1）。
+[首次使用界面](../docs/first-run.png) · [示教工作区](../docs/teaching.png) · [完整用户指南](../README.md)
 
 ## 模块
 
 | 文件 | 职责 |
 | --- | --- |
+| `frontend/design.py` | 界面主题、矢量图标、下拉菜单和首次使用页。 |
 | `frontend/window.py` | 主窗口：工具栏、预览、四个面板、事件表、状态栏与信号连线。 |
 | `frontend/panels.py` | 示教、规则与动作、训练、控制四个面板。 |
 | `frontend/dialogs.py` | 新建项目、动作、规则（三种类型）、选段标注、事件回标对话框。 |
 | `frontend/preview.py` | 预览控件：缩放留白、取景框绘制、拖拽框选、识别结果与模式徽标。 |
+| `frontend/overlays.py` | 组件定位、待机与触发状态、动画绘制。仅在视频矩形内合成，识别使用原帧。 |
 | `frontend/geometry.py` | 窗口坐标 ↔ 原帧归一化取景框的换算（纯函数，可单测）。 |
 | `frontend/throttle.py` | 每 100 毫秒提交一帧的时间门槛、忙时跳过、推理频率统计。 |
 | `frontend/frame_source.py` | 摄像头与录像两种帧源，接口与 `camera.CameraStream` 一致。 |
@@ -61,7 +64,7 @@ python main.py --no-connect --projects D:\ucaec-projects --model-dir models\mobi
 
 ## 与乙的接口（`backend/`）
 
-`frontend/bridge.py` 按 README §5.4 逐个封装乙的模块，界面不直接 import `backend`：
+`frontend/bridge.py` 按 [项目方案](../plan.md) §5.4 逐个封装乙的模块，界面与后端共用 `backend/overlays.py` 的组件名称、默认位置和配置约定。动作可单独绑定 `overlay`，也可同时保留 `exePath`。`overlayPosition` 为原片中归一化的中心坐标。仅组件实控返回 `OVERLAY`，预览保持 `PREVIEW`。
 
 | 界面动作 | 桥接调用 |
 | --- | --- |
@@ -116,14 +119,14 @@ projects/<projectId>/
 `scripts/build-client.ps1` 用 PyInstaller 目录模式打包，产物在
 `dist/TeachableReality/TeachableReality.exe`；`models/`、`demo-programs/` 会被复制到主程序
 旁边，`frontend/paths.py` 用 `sys._MEIPASS` 定位随包资源、用主程序目录存 `data/`。断网验收
-按 README §6 执行。TensorFlow 体积较大，首次构建耗时以分钟计。
+按[项目方案](../plan.md)第 6 节执行。TensorFlow 体积较大，首次构建耗时以分钟计。
 
 ## 测试
 
 ```powershell
-python -m unittest discover -s tests -v      # 乙方与丙方全部单测
-python -m unittest tests.test_frontend -v    # 只跑客户端（36 项）
-python scripts\ui_e2e_check.py               # 真实模型：训练 → 启用 → 回放 → 回标 → 导出
+.\scripts\project-python.ps1 -m unittest discover -s tests -v      # 乙方与丙方全部单测
+.\scripts\project-python.ps1 -m unittest discover -s tests -p test_frontend.py -v    # 只跑客户端
+.\scripts\project-python.ps1 scripts\ui_e2e_check.py               # 真实模型训练、启用、回放、回标、导出、再训练与复测
 ```
 
 `tests/test_frontend.py` 覆盖：几何换算（缩放、留白、镜像、拖框、夹紧）、100 毫秒节流与
@@ -132,7 +135,7 @@ python scripts\ui_e2e_check.py               # 真实模型：训练 → 启用 
 开始控制门槛。
 
 `scripts/ui_e2e_check.py` 用合成图片与录像跑通「建项目 → 导入 → 后台训练 → 启用 → 预览会话 →
-命中 PREVIEW → 关键帧回标 → 验收导出」，不依赖摄像头，适合演示机断网自检。
+命中 PREVIEW → 关键帧回标 → 验收导出 → 再训练 → 独立复测 → 启用和回退」，不依赖摄像头，适合演示机断网自检。
 
 ## 已知限制
 
@@ -140,5 +143,5 @@ python scripts\ui_e2e_check.py               # 真实模型：训练 → 启用 
 - 事件表只保留本次运行中产生的事件，历史记录以 `events/events.csv` 为准（验收导出会归档）。
 - 有序步骤提示是客户端按 `backend.rules` 的推进规则做的显示镜像；触发仍完全由乙判定，
   两边的推进条件在 `tests/test_frontend.py` 里用同一组帧逐帧对照。
-- 训练、推理与启用版本依赖 TensorFlow/Keras；缺少依赖时界面会给出导入错误提示，其余
+- 未提供验证片段时可训练快速试教版本，验证指标留空。训练、推理与启用版本依赖 TensorFlow/Keras；缺少依赖时界面会给出导入错误提示，其余
   编辑与录像功能仍可用。

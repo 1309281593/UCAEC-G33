@@ -53,6 +53,8 @@ class RuleEngine:
     def update(self, t_ms, stable_class_id, *, stable_changed, uncertain=False):
         """按帧时间推进规则；``uncertain`` 仅作提示，稳定状态在低置信帧期间保持不变。"""
         t_ms = float(t_ms)
+        if uncertain:
+            stable_class_id, stable_changed = None, False
         events = []
         events.extend(self._update_pose(t_ms, stable_class_id, stable_changed))
         events.extend(self._update_state(t_ms, stable_class_id, stable_changed))
@@ -78,10 +80,10 @@ class RuleEngine:
             rule_id = rule["ruleId"]
             from_id = rule["fromClassId"]
             to_id = rule["toClassId"]
+            self._expire_state(rule_id, t_ms)
             baseline = self._baseline[rule_id]
 
             if stable is None:
-                self._expire_state(rule_id, t_ms)
                 continue
 
             if stable in (from_id, to_id):
@@ -93,10 +95,8 @@ class RuleEngine:
                     self._baseline[rule_id] = to_id
                 elif changed:
                     self._baseline[rule_id] = stable
-            elif changed:
+            elif changed and stable != self._idle:
                 self._baseline[rule_id] = None
-            else:
-                self._expire_state(rule_id, t_ms)
         return events
 
     def _expire_state(self, rule_id, t_ms):

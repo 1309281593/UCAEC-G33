@@ -7,12 +7,14 @@
 from typing import Optional, Tuple
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
+from .design import icon
+from .overlays import OverlayScene
 from .geometry import (FULL_FRAME, Roi, describe_roi, roi_from_drag, to_widget_rect)
 
-BACKGROUND = QColor("#101820")
+BACKGROUND = QColor("#172239")
 FRAME_ROI = QColor("#2fd48a")
 DIMMER = QColor(8, 14, 18, 150)
 TEXT = QColor("#e8f1f5")
@@ -25,13 +27,15 @@ class PreviewWidget(QWidget):
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self.setMinimumSize(480, 360)
+        self.setMinimumSize(290, 130)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setCursor(Qt.CrossCursor)
+        self.effects = OverlayScene()
         self._image: Optional[QImage] = None
         self._frame_size: Tuple[int, int] = (0, 0)
         self._roi: Roi = FULL_FRAME
-        self._placeholder = "尚未连接帧源"
+        self._placeholder = "连接摄像头查看画面"
+        self._empty_icon = icon("camera", "#d7e2ff", 36)
         self._badge = "仅预览"
         self._badge_active = False
         self._prediction = ""
@@ -47,7 +51,16 @@ class PreviewWidget(QWidget):
         self._frame_size = (width, height)
         self.update()
 
-    def clear_frame(self, placeholder: str = "尚未连接帧源") -> None:
+    def snapshot(self):
+        return QImage(self._image) if self._image is not None else None
+
+    def reset_effects(self, project=None):
+        self.effects.prepare(project or {})
+        self.update()
+
+    def clear_frame(self, placeholder: str = "连接摄像头查看画面") -> None:
+        self.reset_effects()
+        self._drag_start = self._drag_now = None
         self._image = None
         self._frame_size = (0, 0)
         self._placeholder = placeholder
@@ -107,6 +120,9 @@ class PreviewWidget(QWidget):
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
+        outline = QPainterPath()
+        outline.addRoundedRect(QRectF(self.rect()), 10, 10)
+        painter.setClipPath(outline)
         painter.fillRect(self.rect(), BACKGROUND)
         if self._image is None:
             self._paint_placeholder(painter)
@@ -115,16 +131,28 @@ class PreviewWidget(QWidget):
         painter.end()
 
     def _paint_placeholder(self, painter: QPainter) -> None:
+        cx, cy = self.width() / 2, self.height() / 2
+        painter.setPen(QPen(QColor("#293955"), 2, Qt.SolidLine, Qt.RoundCap))
+        if self.height() > 195:
+            for x in range(-7, 8):
+                for y in range(-4, 5):
+                    if x*x + 2*y*y > 9 and x*x + 2*y*y < 46:
+                        painter.drawPoint(QPointF(cx + x*19, cy - 24 + y*18))
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#2c3e62"))
+        painter.drawEllipse(QPointF(cx, cy - 23), 34, 34)
+        self._empty_icon.paint(painter, int(cx - 18), int(cy - 41), 36, 36)
         painter.setPen(TEXT)
         font = QFont(self.font())
-        font.setPointSize(11)
+        font.setPixelSize(15)
         painter.setFont(font)
-        painter.drawText(self.rect(), Qt.AlignCenter, self._placeholder)
+        painter.drawText(QRectF(8, cy + 22, self.width()-16, 30), Qt.AlignCenter, self._placeholder)
 
     def _paint_frame(self, painter: QPainter) -> None:
         rect = self._display_rect()
         painter.drawImage(rect, self._image)
         self._paint_roi(painter, rect)
+        self.effects.paint(painter, rect)
         self._paint_badge(painter)
         self._paint_prediction(painter)
         self._paint_drag(painter)
@@ -140,8 +168,6 @@ class PreviewWidget(QWidget):
 
     def _paint_roi(self, painter: QPainter, rect: QRectF) -> None:
         if self._roi == FULL_FRAME:
-            painter.setPen(QPen(FRAME_ROI, 1, Qt.DashLine))
-            painter.drawRect(rect.adjusted(1, 1, -1, -1))
             return
         x, y, w, h = to_widget_rect(self._roi, self._frame_size, (self.width(), self.height()))
         box = QRectF(x, y, w, h)

@@ -5,6 +5,7 @@
 代码在两种来源上完全一致。
 """
 
+import math
 import threading
 import time
 from dataclasses import dataclass
@@ -16,7 +17,7 @@ import cv2
 from camera import Frame, close_camera, open_camera
 
 
-class SourceFinished(RuntimeError):
+class SourceFinished(EOFError):
     """录像播放到片尾。"""
 
 
@@ -116,30 +117,30 @@ class VideoSource:
                 raise OSError(f"无法解码录像 {self.path.name}")
             started = time.monotonic()
             index = 0
-            fallback_ms = 0.0
+            fallback_ms = -1.0
             while not self._stop.is_set():
                 ok, image = capture.read()
                 if not ok or image is None:
                     break
                 index += 1
                 media_ms = float(capture.get(cv2.CAP_PROP_POS_MSEC))
-                if media_ms <= 0 or media_ms < fallback_ms:
-                    media_ms = fallback_ms + 1000.0 / self._fps
+                if not math.isfinite(media_ms) or media_ms < 0 or media_ms <= fallback_ms:
+                    media_ms = 0.0 if index == 1 else fallback_ms + 1000.0 / self._fps
                 fallback_ms = media_ms
                 if self.flip:
                     image = cv2.flip(image, 1)
                 image.setflags(write=False)
                 frame = Frame(index, int(round(media_ms)), image)
-                with self._changed:
-                    self._latest = frame
-                    if index == 1:
-                        self._size = (image.shape[1], image.shape[0])
-                    self._changed.notify_all()
                 # 按媒体时间配速，慢机器丢帧而不改变时间轴。
                 target = started + (media_ms / 1000.0) / self.speed
                 remaining = target - time.monotonic()
                 if remaining > 0 and self._stop.wait(remaining):
                     return
+                with self._changed:
+                    self._latest = frame
+                    if index == 1:
+                        self._size = (image.shape[1], image.shape[0])
+                    self._changed.notify_all()
             with self._changed:
                 self._finished = not self._stop.is_set()
                 self._changed.notify_all()

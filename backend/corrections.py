@@ -122,7 +122,7 @@ def _apply(project_id, root, clip_id, requested, frames):
             "imageId": f"{clip_id}#{frame_id}",
             "clipId": clip_id,
             "frameId": frame_id,
-            "tMs": 0.0,
+            "tMs": float(frames[frame_id].get("tMs", 0.0)),
             "label": label,
             "split": "train",
             "width": int(image.shape[1]),

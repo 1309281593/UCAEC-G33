@@ -1,11 +1,14 @@
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import numpy as np
 
 from backend import config, store
 from backend.sessions import SessionService
+from backend.events import EventStore
+from backend.corrections import correct_frames
 
 
 class FakeEngine:
@@ -286,6 +289,151 @@ class SessionTests(unittest.TestCase):
             service.get_session("ses_9999")
         with self.assertRaises(store.ProjectError):
             service.stop_session("ses_9999")
+
+    def test_duplicate_and_late_frames_do_not_advance_state(self):
+        service, _, launcher = self.service()
+        sid = service.start_session(self.pid, "camera", "control")
+        service.submit_frame(sid, 2, 100, self.crop)
+        for frame_id, ms in [(2, 100), (1, 200), (3, 50), (4, float("nan"))]:
+            with self.assertRaises(store.ProjectValidationError):
+                service.submit_frame(sid, frame_id, ms, self.crop)
+        self.assertEqual(service.get_performance(sid)["count"], 1)
+        self.assertFalse(launcher.calls)
+
+    def test_stop_after_decision_and_change_during_prediction_block_launch(self):
+        for interrupt in ("stop", "version"):
+            service, engines, launcher = self.service()
+            sid = service.start_session(self.pid, "camera", "control")
+            for i in range(1, 3):
+                service.submit_frame(sid, i, i * 100, self.crop)
+            if interrupt == "stop":
+                rules = service._session(sid)["rules"]
+                update = rules.update
+
+                def decision(*args, **kwargs):
+                    events = update(*args, **kwargs)
+                    service.stop_session(sid)
+                    return events
+
+                rules.update = decision
+            else:
+                predict = engines[0].predict
+
+                def switch(crop):
+                    self.set_active("ver_0002")
+                    return predict(crop)
+
+                engines[0].predict = switch
+            with self.assertRaises(store.ProjectError):
+                service.submit_frame(sid, 3, 300, self.crop)
+            self.assertEqual(launcher.calls, [])
+            self.assertTrue(engines[0].closed)
+            self.assertFalse(service._session(sid)["recent"])
+
+    def test_preview_candidate_never_replaces_active_or_controls(self):
+        service, engines, launcher = self.service()
+        with self.assertRaises(store.ProjectValidationError):
+            service.start_session(self.pid, "camera", "control", version_id="ver_0002")
+        with patch("backend.versions.check_preview"):
+            sid = service.start_session(self.pid, "camera", "preview", version_id="ver_0002")
+        self.assertEqual(engines[0].version, "ver_0002")
+        for i in range(1, 4):
+            service.submit_frame(sid, i, i * 100, self.crop)
+        self.assertEqual(launcher.calls, [("act_0001", True)])
+        self.assertEqual(store.load_project(self.pid, root=self.root)["activeVersion"], "ver_0001")
+
+    def test_keyframes_keep_predictions_and_correction_time(self):
+        service, _, _ = self.service()
+        sid = service.start_session(self.pid, "camera", "control")
+        for i in range(1, 5):
+            service.submit_frame(sid, i, i * 100, self.crop)
+        service.record_feedback(sid, 312.0)
+        service.stop_session(sid)
+        info = service.get_performance(sid)
+        self.assertEqual(info["launch"]["p95Ms"], 1.5)
+        self.assertEqual(info["feedback"]["p95Ms"], 312.0)
+        event = EventStore().get_event(self.pid, "evt_0001", root=self.root)
+        self.assertEqual(len(event["keyframes"]), 4)
+        for frame in event["keyframes"]:
+            self.assertEqual(frame["tMs"], frame["frameId"] * 100)
+            self.assertEqual(frame["top1ClassId"], "cls_0002")
+            self.assertAlmostEqual(frame["score"], .8)
+        correct_frames(self.pid, "evt_0001", {4: "cls_0001"}, root=self.root)
+        from backend.samples import load_clip_frames
+        frames = load_clip_frames(self.pid, "fix-evt_0001", root=self.root)
+        self.assertEqual(frames[0]["tMs"], 400.0)
+
+    def test_camera_control_can_trigger_only_ar_without_opening_a_process(self):
+        config.save_action(self.pid, {
+            "actionId": "act_0001", "name": "桌面风扇", "overlay": "fan",
+        }, root=self.root)
+        with patch("backend.launcher.subprocess.Popen") as launch_process:
+            service = SessionService(root=self.root, engine_factory=lambda *a, **kw: FakeEngine())
+            sid = service.start_session(self.pid, "camera", "control")
+            rows = [ev for i in range(1, 14) for ev in
+                    service.submit_frame(sid, i, i * 100, self.crop)["events"]]
+            launch_process.assert_not_called()
+        service.stop_session(sid)
+        self.assertEqual([(e["launch"]["overlay"], e["launch"]["result"]) for e in rows],
+                         [("fan", "OVERLAY")])
+
+    def test_book_replay_emits_lamp_once_after_opening_not_on_first_sight(self):
+        preset = store.create_project({"name": "课堂"}, root=self.root, demo_dir=self.root / "demo")
+        preset["activeVersion"] = "ver_0001"
+        store.save_project(preset, root=self.root)
+        engine = FakeEngine()
+        service = SessionService(root=self.root, engine_factory=lambda *a, **kw: engine)
+        sid = service.start_session(preset["projectId"], "replay", "preview")
+        rows = []
+        labels = ["cls_0004"] * 6 + ["cls_0003"] * 6 + ["cls_0004"] * 14
+        for i, label in enumerate(labels, 1):
+            engine.class_id = label
+            rows.extend(service.submit_frame(sid, i, i * 100, self.crop)["events"])
+        service.stop_session(sid)
+        self.assertEqual(len(rows), 1)
+        self.assertGreater(rows[0]["frameId"], 12)
+        self.assertEqual(rows[0]["launch"]["result"], "PREVIEW")
+        self.assertEqual(rows[0]["launch"]["overlay"], "lamp")
+
+    def test_classroom_preset_dispatches_only_on_the_expected_transitions(self):
+        preset = store.create_project({"name": "课堂"}, root=self.root, demo_dir=self.root / "demo")
+        preset["activeVersion"] = "ver_0001"
+        store.save_project(preset, root=self.root)
+        ids = {c["name"]: c["classId"] for c in preset["categories"]}
+        programs = {a["actionId"]: Path(a["exePath"]).name for a in preset["actions"]}
+        sequence = [("书摊开", 5), ("书合上", 4), ("书摊开", 12),
+                    ("空闲", 6), ("竖拇指", 30), ("空闲", 5), ("竖拇指", 5)]
+        for source, mode in [("replay", "preview"), ("camera", "preview"), ("camera", "control")]:
+            with self.subTest(source=source, mode=mode):
+                service, engines, launcher = self.service()
+                sid = service.start_session(preset["projectId"], source, mode)
+                index = 0
+                for label, count in sequence:
+                    engines[0].class_id = ids[label]
+                    for _ in range(count):
+                        index += 1
+                        service.submit_frame(sid, index, 100 * index, self.crop)
+                service.stop_session(sid)
+                self.assertEqual([(programs[action], preview) for action, preview in launcher.calls],
+                                 [(name, mode == "preview") for name in
+                                  ("BookOpen.exe", "ThumbUp.exe", "ThumbUp.exe")])
+
+    def test_book_baseline_expires_on_gaps_and_low_confidence(self):
+        config.add_class(self.pid, "书摊开", root=self.root)
+        config.save_rule(self.pid, {
+            "ruleId": "rul_0001", "type": "state_change", "fromClassId": "cls_0002",
+            "toClassId": "cls_0003", "actionId": "act_0001",
+        }, root=self.root)
+        for gap, expected in [("", 1), ("?" * 4, 1), ("?" * 20, 0), ("-" * 20, 0)]:
+            service, engines, launcher = self.service()
+            sid = service.start_session(self.pid, "replay", "preview")
+            for i, symbol in enumerate("CCC" + gap + "OOOOOO"):
+                if symbol == "-":
+                    continue
+                engines[0].class_id = "cls_0003" if symbol == "O" else "cls_0002"
+                engines[0].result["score"] = .4 if symbol == "?" else .95
+                service.submit_frame(sid, i, i * 100, self.crop)
+            self.assertEqual(len(launcher.calls), expected, gap)
 
 
 if __name__ == "__main__":

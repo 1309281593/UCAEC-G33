@@ -6,12 +6,10 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-Write-Host "安装后端依赖（乙）：backend/requirements.txt"
-python -m pip install -r backend/requirements.txt
-Write-Host "安装采集依赖（丁）：camera/requirements.txt"
-python -m pip install -r camera/requirements.txt
-Write-Host "安装界面依赖（丙）：frontend/requirements.txt"
-python -m pip install -r frontend/requirements.txt
+$python = Join-Path $PSScriptRoot 'project-python.ps1'
+& $python -m pip install -r backend/requirements.txt -r camera/requirements.txt -r frontend/requirements.txt -c backend/requirements-lock.txt
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "自检：python main.py --check"
-python main.py --check
+& $python main.py --check
+exit $LASTEXITCODE
